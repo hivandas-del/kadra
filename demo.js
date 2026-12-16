@@ -25,11 +25,22 @@ const ins = (t, o) => { const k = Object.keys(o); return Number(db.prepare(`INSE
 const hashPw = pw => { const salt = crypto.randomBytes(16).toString('hex'); return `${salt}:${crypto.scryptSync(pw, salt, 64).toString('hex')}`; };
 
 const cid = ins('comptes', { settings: {} });
-const { S, C } = remplirDemo(db, cid, { url: URL });
-// Modèle DEVIS 015 (reproduit par Kadra, gardé dans demo-015.json, hors GitHub) : remis à chaque lancement, mise en page par défaut.
-try {
-  const m = JSON.parse(fs.readFileSync('demo-015.json', 'utf8'));
-  Object.assign(S, { template_id: ins('templates', { compte_id: cid, nom: m.nom, html: m.html, builtin: 0 }), logo: m.logo || S.logo, cachet: m.cachet || S.cachet });
+const { S, C } = remplirDemo(db, cid, { url: URL, jours: Math.round((Date.parse(new Date().toISOString().slice(0, 10)) - Date.parse("2026-10-31")) / 864e5) });
+// Devis brouillon daté du jour (en tête de la liste), avec les coordonnées, logo et cachet de son entreprise à lui (data.emetteur) : vrais devis montrés aux artisans.
+const auj = new Date().toISOString().slice(0, 10), ech = new Date(Date.now() + 30 * 864e5).toISOString().slice(0, 10);
+const devisDemo = (compte, tpl, client, dv, extra = {}) => {
+  const t = totaux({ lignes: dv.lignes });
+  ins('documents', { compte_id: compte, type: 'devis', numero: dv.numero, client_id: ins('clients', { compte_id: compte, ...client }), template_id: tpl, statut: 'brouillon',
+    date: compte === cid ? auj : dv.date, echeance: compte === cid ? ech : dv.date, total_ht: t.ht, total_ttc: t.ttc, token: crypto.randomBytes(24).toString('hex'),
+    data: { client, objet: dv.objet, adresse_chantier: dv.adresse_chantier, notes: '', lignes: dv.lignes, ...extra } });
+};
+// Vrais devis d'artisans (Golden, SARL DAS) : pas dans une démo publique (DEMO_FICTIF=1, ex. captures du film).
+const vrais = !process.env.DEMO_FICTIF;
+// Modèle DEVIS 015 de Golden Construction (reproduit par Kadra, gardé dans demo-015.json, hors GitHub) : mise en page par défaut + son devis DEVIS-015.
+if (vrais) try {
+  const m = JSON.parse(fs.readFileSync('demo-015.json', 'utf8')), tpl = ins('templates', { compte_id: cid, nom: 'Golden Construction', html: m.html, builtin: 0 });
+  Object.assign(S, { template_id: tpl, logo: m.logo || S.logo, cachet: m.cachet || S.cachet });
+  if (m.devis) devisDemo(cid, tpl, m.client, m.devis, { emetteur: m.emetteur, logo: m.logo, cachet: m.cachet });
 } catch (e) { if (e.code !== 'ENOENT') console.error('Modèle DEVIS 015 non repris :', e.message); }
 if (boite) Object.assign(S, { imap_host: boite.imap.host, imap_port: boite.imap.port, imap_user: boite.user, imap_pass: boite.pass });
 db.prepare('UPDATE comptes SET settings=? WHERE id=?').run(JSON.stringify(S), cid);
@@ -37,16 +48,18 @@ ins('users', { compte_id: cid, email: 'demo@kadra.fr', nom: 'Mehmet Yildiz', has
 ins('users', { compte_id: cid, email: 'lea.garnier@example.com', nom: 'Léa Garnier', hash: hashPw('demo1234'), role: 'membre', langue: 'fr-FR' });
 ins('users', { compte_id: ins('comptes', { settings: { nom: 'Équipe Kadra' } }), email: 'equipe@kadra.fr', nom: 'Équipe Kadra', hash: hashPw('demo1234'), role: 'admin', langue: 'fr-FR' });
 // Compte SARL DAS (son devis Excel « DEVIS DAS 2026-79B » repris en mise en page + le devis lui-même), gardé dans demo-das.json (hors GitHub).
-try {
+if (vrais) try {
   const j = JSON.parse(fs.readFileSync('demo-das.json', 'utf8')), dc = ins('comptes', { settings: {} });
   const tpl = ins('templates', { compte_id: dc, nom: j.modele.nom, html: j.modele.html, builtin: 0 });
   db.prepare('UPDATE comptes SET settings=? WHERE id=?').run(JSON.stringify({ ...j.entreprise, email: 'das@kadra.fr', template_id: tpl }), dc);
-  const cl = ins('clients', { compte_id: dc, ...j.client });
-  const t = totaux({ lignes: j.devis.lignes });
-  ins('documents', { compte_id: dc, type: 'devis', numero: j.devis.numero, client_id: cl, template_id: tpl, statut: 'brouillon', date: j.devis.date, echeance: j.devis.date,
-    total_ht: t.ht, total_ttc: t.ttc, token: crypto.randomBytes(24).toString('hex'),
-    data: { client: j.client, objet: j.devis.objet, adresse_chantier: j.devis.adresse_chantier, notes: '', lignes: j.devis.lignes } });
+  devisDemo(dc, tpl, j.client, j.devis);
   ins('users', { compte_id: dc, email: 'das@kadra.fr', nom: 'SARL DAS', hash: hashPw('demo1234'), role: 'admin', langue: 'fr-FR' });
+  // aussi dans le compte demo@kadra.fr : sa mise en page + son devis, aux coordonnées de SARL DAS
+  const e = j.entreprise, tplDemo = ins('templates', { compte_id: cid, nom: j.modele.nom, html: j.modele.html, builtin: 0 });
+  devisDemo(cid, tplDemo, j.client, j.devis, { cachet: e.cachet, emetteur: { nom: e.nom, adresse: e.adresse, tel: e.tel, siret: e.siret, tva_intra: e.tva_intra, rcs: e.rcs } });
+  // entreprise du compte démo = SARL DAS (à la place de Yildiz Rénovation) ; ce que DAS n'a pas (logo, IBAN, site, assurance) est vidé
+  Object.assign(S, { ...e, email: 'das@kadra.fr', logo: e.logo || '', site: '', assurance: '', iban: '', bic: '', template_id: tplDemo });
+  db.prepare('UPDATE comptes SET settings=? WHERE id=?').run(JSON.stringify(S), cid);
 } catch (e) { if (e.code !== 'ENOENT') console.error('Compte SARL DAS non créé :', e.message); }
 
 // Nouveaux e-mails de clients déposés dans la boîte de test : à récupérer avec « Relever la boîte mail » (ou tout seuls dans les 10 min).

@@ -1,0 +1,35 @@
+{
+  "expo": {
+    "name": "Kadra",
+    "slug": "kadra",
+    "scheme": "kadra",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "ios": {
+      "bundleIdentifier": "fr.kadra.app",
+      "supportsTablet": false,
+      "infoPlist": { "ITSAppUsesNonExemptEncryption": false }
+    },
+    "android": {
+      "package": "fr.kadra.app",
+      "adaptiveIcon": { "backgroundColor": "#14213D", "foregroundImage": "./assets/android-icon-foreground.png" },
+      "predictiveBackGestureEnabled": false,
+      "softwareKeyboardLayoutMode": "resize"
+    },
+    "plugins": [
+      "expo-router",
+      "expo-secure-store",
+      ["expo-speech-recognition", {
+        "microphonePermission": "Kadra utilise le micro pour que vous dictiez vos devis.",
+        "speechRecognitionPermission": "Kadra transforme votre voix en texte pour rédiger vos devis."
+      }],
+      "expo-sharing",
+      ["expo-image-picker", { "cameraPermission": "Kadra utilise l'appareil photo pour vos tickets d'achat et les photos de chantier." }],
+      "expo-font",
+      ["expo-splash-screen", { "image": "./assets/splash-icon.png", "imageWidth": 120, "backgroundColor": "#F3F2EE" }]
+    ],
+    "extra": { "apiUrl": "" }
+  }
+}

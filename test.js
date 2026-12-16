@@ -1,7 +1,7 @@
 // Vérifications des calculs d'argent et du rendu. Lancer : npm test
 import assert from 'node:assert/strict';
 import { totaux, lignesAcompte, lignesSolde, lignesSituation, retenue, r2 } from './public/calc.js';
-import { renderDoc, fill, BUILTINS, SAMPLE } from './templates.js';
+import { renderDoc, renderEdit, fill, BUILTINS, SAMPLE } from './templates.js';
 
 const devis = { numero: 'DEV-2026-0001', data: { remise_pct: 10, lignes: [
   { type: 'section', designation: 'Lot 1' },
@@ -80,9 +80,52 @@ for (const [doc, s] of [
   const html = renderDoc({ type: 'devis', template_id: 3, data: { lignes: [{ type: 'ligne', designation: 'A', qte: 10, pu: null, montant: 150, tva: 10 }] } }, { retouches: { 3: { align: { total: 'center', x: 'red' }, img: { logo: { x: 12, y: '-4</style>' } } } } }, BUILTINS[0].html);
   assert.ok(html.includes('.c-total{text-align:center!important}') && html.includes('img.logo{transform:translate(12px,0px)}') && !html.includes('.c-x') && html.includes('150,00'));
 }
+{ // mise en forme façon Word : police, taille, gras, couleur gardées au PDF ; valeurs hors liste ignorées (pas de CSS injecté)
+  const html = renderDoc({ type: 'devis', data: { objet: 'Salle de bain', client: { nom: 'Mme Martin' }, fmt: { '*': { f: 'Georgia' }, 'data.objet': { t: 18, b: true, c: '#c00000' }, 'data.client.nom': { f: 'x;}body{display:none', c: 'red;}' } },
+    lignes: [{ type: 'ligne', designation: 'Pose', qte: 1, pu: 100, tva: 10, fmt: { designation: { i: true, f: 'Verdana' }, montant: { u: true } } }] } }, {}, BUILTINS[0].html);
+  assert.ok(html.includes(`.page,.page *{font-family:'Georgia',serif!important}`));
+  assert.ok(html.includes('font-size:18px!important;font-weight:700!important;color:#c00000!important">Salle de bain</span>'));
+  assert.ok(html.includes(`font-family:'Verdana',sans-serif!important;font-style:italic!important">Pose</span>`) && html.includes('text-decoration:underline!important'));
+  assert.ok(!html.includes('body{display:none') && !html.includes('red;') && !/\u0002|\u0003|\u0004/.test(html));
+  // fond et alignement d'une case : sur la case du tableau ; hors tableau, le fond surligne le texte
+  const c = renderDoc({ type: 'devis', data: { objet: 'X', fmt: { 'data.objet': { fd: '#fff3bf', a: 'center' } }, lignes: [{ type: 'section', designation: 'LOT 1', fmt: { designation: { fd: '#14213d', c: '#ffffff', m: true } } },
+    { type: 'ligne', designation: 'Pose', qte: 1, pu: 100, tva: 10, fmt: { montant: { fd: '#ffe3e3', a: 'right', s: true, u: true } } }] } }, {}, BUILTINS[0].html);
+  assert.ok(c.includes('<span style="background:#fff3bf!important" data-al="center">X</span>') && c.includes(':has(> [data-al=center]:not(button))'));
+  assert.ok(c.includes('style="position:relative;background:#14213d!important"') && c.includes('text-transform:uppercase!important'));
+  assert.ok(!c.includes('<td class="c-num" style')); // section : seule la case du titre prend le fond
+  assert.ok(c.includes('background:#ffe3e3!important;text-align:right!important"') && c.includes('text-decoration:underline line-through!important'));
+  console.log('OK : mise en forme du texte');
+  // cases comme dans Word (fond, largeur, taille de toute une case) : même repère au PDF et sur la feuille, valeurs piégées refusées
+  const doc = { type: 'devis', data: { client: {}, lignes: [{ type: 'ligne', designation: 'Pose', qte: 1, pu: 100, tva: 10 }],
+    fmt: { 'k:3': { fd: '#fff3bf', w: 40, t: 16 }, 'k:th-qte': { w: 25, fd: '#000000' }, 'k:tot-ttc-1': { fd: 'red;}' }, 'k:x"]{}': { fd: '#000000' }, 'k:5': { w: '50%;color:red', h: 9999 } } } };
+  const k = renderDoc(doc, {}, BUILTINS[0].html), ids = h => h.match(/data-kc="\d+"/g).join();
+  assert.equal(ids(k), ids(renderEdit(doc, {}, BUILTINS[0].html, {})));
+  assert.ok(k.includes('[data-kc="3"]:not(#_){background:#fff3bf!important}') && k.includes('[data-kc="3"]:not(#_){width:40%!important') && k.includes('font-size:16px!important'));
+  assert.ok(k.includes('table.lignes .c-qte:not(#_){width:25%') && k.includes('data-kc="tot-ttc-1"'));
+  assert.ok(!k.includes('red;') && !k.includes('x"]') && !k.includes('[data-kc="5"]'));
+  console.log('OK : cases (fond, largeur)');
+  // Espaces ajoutés comme dans Word : au-dessus d'un texte (fmt.e), d'une ligne (l.espace), des totaux (data.espaces, négatif permis) ; rien d'autre n'entre dans le CSS
+  const e = renderDoc({ type: 'devis', data: { objet: 'X', fmt: { 'data.objet': { e: 34 } }, espaces: { totaux: -17, signature: '20px;color:red' },
+    lignes: [{ type: 'ligne', designation: 'Pose', qte: 1, pu: 100, tva: 10, espace: 17 }, { type: 'ligne', designation: 'Dépose', qte: 1, pu: 50, tva: 10, espace: 999 }] } }, {}, BUILTINS[0].html);
+  assert.ok(e.includes('display:inline-block!important;margin-top:34px!important">X</span>'));
+  assert.ok(e.includes('<div class="kd-esp" style="height:17px"></div>Pose') && !e.includes('height:999px'));
+  assert.ok(e.includes('<div class="kd-esp" style="margin-top:-17px">') && !e.includes('color:red'));
+  console.log('OK : espaces ajoutés');
+}
+{ // textes de la mise en page réécrits à la main (data.textes) : remplacés partout, échappés, texte vidé = retiré, champs jamais touchés
+  const doc = { ...SAMPLE, data: { ...SAMPLE.data, textes: { 'Le client': '<b>Maître</b> d’ouvrage', 'Objet :': 'Chantier :', 'Rénovation salle de bain': 'piège' } } };
+  const html = renderDoc(doc, { nom: 'X' }, BUILTINS[0].html);
+  assert.ok(html.includes('&lt;b&gt;Maître&lt;/b&gt; d’ouvrage') && !html.includes('<b>Maître'), 'texte réécrit échappé');
+  assert.ok(html.includes('Chantier :</b> Rénovation salle de bain'), 'texte devant un champ réécrit, le champ (objet) intact');
+  const vide = renderDoc({ ...SAMPLE, data: { ...SAMPLE.data, textes: { 'Le client': '' } } }, { nom: 'X' }, BUILTINS[0].html);
+  assert.ok(!/>\s*Le client\s*</.test(vide) && !/[\u0001-\u0004]/.test(vide));
+  const centre = renderDoc({ ...SAMPLE, data: { ...SAMPLE.data, fmt: { 't:Le client': { a: 'center', b: true, c: 'red;}' } } } }, { nom: 'X' }, BUILTINS[0].html);
+  assert.ok(/<span style="font-weight:700!important" data-al="center">Le client<\/span>/.test(centre), 'texte de la mise en page mis en forme et centré dans sa case');
+  console.log('OK : textes réécrits sur la feuille');
+}
 { // lignes laissées vides : absentes du document envoyé (une seule ligne affichée), le prix global compte toujours
   const html = renderDoc({ type: 'devis', data: { forfait_ht: 500, lignes: [{ type: 'ligne', designation: 'Peinture', qte: 1, pu: null, tva: 10 }, ...Array(5).fill({ type: 'ligne', designation: ' ', qte: 1, pu: null, tva: 10 })] } }, {}, BUILTINS[0].html);
-  assert.equal(html.match(/<tbody>([\s\S]*?)<\/tbody>/)[1].match(/<tr>/g).length, 1);
+  assert.equal(html.match(/<tbody>([\s\S]*?)<\/tbody>/)[1].match(/<tr[ >]/g).length, 1);
   assert.ok(html.includes('550,00'));
 }
 console.log('OK : Factur-X cohérent');
@@ -151,7 +194,7 @@ const lots = renderDoc({ type: 'devis', data: { client: {}, lignes: [{ type: 'se
   { designation: '1.1. Protections', qte: 1, pu: 400, tva: 10 }, { designation: 'Chape', qte: 19, pu: 95, montant: null, tva: 10 }, { type: 'section', designation: 'LOT 2' }] } }, {}, lotTpl);
 assert.match(lots, /LOT 1<\/td><td class="c-qte n"><\/td><td class="c-pu n"><\/td><td class="c-total n">2\s205,00\s€<\/td>/);
 assert.match(lots, /LOT 2<\/td><td class="c-qte n"><\/td><td class="c-pu n"><\/td><td class="c-total n"><\/td>/);
-assert.match(lots, /<tr class="niv1"><td class="c-designation">1\. PRÉPARATION/);
+assert.match(lots, /<tr data-l="\d+" class="niv1"><td class="c-designation">1\. PRÉPARATION/);
 assert.doesNotMatch(lots, /class="niv1"><td class="c-designation">1\.1\./);
 console.log('OK : total des lots');
 

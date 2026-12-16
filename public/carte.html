@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Carte des visites · Kadra</title>
+<link rel="stylesheet" href="/leaflet/leaflet.css">
+<style>
+  html, body, #carte { margin: 0; height: 100%; background: #E3E7EF; font-family: Manrope, system-ui, sans-serif; }
+  .pt { width: 30px; height: 30px; border-radius: 50%; background: #2F5BEA; color: #fff; font: 800 14px/30px Manrope, system-ui, sans-serif; text-align: center;
+    border: 3px solid #fff; box-shadow: 0 2px 8px rgba(20,33,61,.35); box-sizing: content-box; }
+  .pt.ch { background: #14213D; border-radius: 9px; }
+  .leaflet-popup-content { font: 500 14px/1.4 Manrope, system-ui, sans-serif; color: #14213D; margin: 12px 14px; }
+  .leaflet-popup-content b { font-weight: 800; }
+  .leaflet-popup-content small { color: #6B7280; display: block; }
+  .leaflet-popup-content a.go { display: inline-block; margin-top: 8px; background: #2F5BEA; color: #fff; border-radius: 999px; padding: 6px 14px; text-decoration: none; font-weight: 700; }
+  #vide { position: absolute; inset: auto 12px 12px; z-index: 500; background: #fff; border-radius: 14px; padding: 10px 14px; color: #6B7280; font-size: 14px; display: none; }
+  .encre .pt, .encre .leaflet-popup-content a.go { background: #14213D; } /* appli mobile : encre au lieu du bleu vif */
+  .encre .pt.ch { background: #6E6F76; }
+  .nuit.encre .pt { background: #ECE9E2; color: #15171B; border-color: #15171B; }
+  .nuit, .nuit #carte { background: #0B1222; }
+  .nuit .leaflet-control-attribution { background: rgba(11,18,34,.8); color: #98A1B5; }
+  .nuit .leaflet-control-attribution a { color: #8FA8F8; }
+</style>
+</head>
+<body>
+<div id="carte"></div>
+<div id="vide">Aucune adresse à afficher.</div>
+<script src="/leaflet/leaflet.js"></script>
+<script>
+// Carte des visites : rendez-vous numérotés dans l'ordre des heures (ronds bleus), chantiers en cours (carrés bleu nuit).
+// Points : dans l'adresse après # (appli mobile), sinon /api/carte?jours=N avec la session du site. ?mini=1 = vignette figée sur un point.
+const q = new URLSearchParams(location.search), mini = q.has('mini');
+if (q.has('nuit')) document.documentElement.classList.add('nuit');
+if (q.has('encre')) document.documentElement.classList.add('encre');
+const h = s => String(s ?? '').replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+const carte = L.map('carte', { zoomControl: !mini, attributionControl: !mini, dragging: !mini, scrollWheelZoom: !mini, doubleClickZoom: !mini, touchZoom: !mini, boxZoom: false, keyboard: !mini })
+  .setView([46.6, 2.4], 5);
+// Fond « comme Google Maps » : plan des rues Esri (couleurs habituelles : routes jaunes, parcs verts, eau bleue), gris foncé la nuit. Sans clé.
+// ponytail: tuiles publiques d'Esri ; pour un usage commercial à grande échelle, compte ArcGIS (gratuit jusqu'à 2 M de tuiles/mois) ou MapTiler avec clé.
+L.tileLayer(`https://server.arcgisonline.com/ArcGIS/rest/services/${q.has('nuit') ? 'Canvas/World_Dark_Gray_Base' : 'World_Street_Map'}/MapServer/tile/{z}/{y}/{x}`,
+  { maxZoom: 19, attribution: '© Esri, HERE, Garmin, OpenStreetMap' }).addTo(carte);
+if (q.has('nuit')) L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}', { maxZoom: 19 }).addTo(carte); // noms des rues
+const heure = d => (d && d.includes('T') ? d.slice(11, 16).replace(':', ' h ') : '');
+function poser(pts) {
+  pts = (pts || []).filter(p => p.lat != null);
+  if (!pts.length) { if (!mini) document.getElementById('vide').style.display = 'block'; return; }
+  let n = 0;
+  const m = pts.map(p => {
+    const rdv = p.k === 'rdv', num = rdv ? ++n : '';
+    const icon = L.divIcon({ className: '', html: `<div class="pt${rdv ? '' : ' ch'}">${num || '◼'}</div>`, iconSize: [36, 36], iconAnchor: [18, 18] });
+    const mk = L.marker([p.lat, p.lon], { icon, interactive: !mini, zIndexOffset: rdv ? 1000 : 0 }).addTo(carte);
+    if (!mini) mk.bindPopup(`<b>${h(rdv ? (heure(p.quand) ? heure(p.quand) + ' · ' : '') + p.t : p.t)}</b><small>${h([p.qui, p.adresse].filter(Boolean).join(' · '))}</small>`
+      + `<a class="go" target="_blank" href="https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(p.adresse)}">Partir</a>`);
+    return [p.lat, p.lon];
+  });
+  const cadrer = () => (m.length === 1 ? carte.setView(m[0], mini ? 15 : 14) : carte.fitBounds(m, { padding: [36, 36], maxZoom: 15 }));
+  cadrer();
+  addEventListener('resize', () => { carte.invalidateSize(); cadrer(); }); // le cadre change de taille (page qui se met en place, téléphone tourné)
+}
+const donnes = location.hash.length > 1 ? JSON.parse(decodeURIComponent(location.hash.slice(1))) : window.POINTS;
+if (donnes) poser(donnes);
+else fetch('/api/carte?jours=' + (+q.get('jours') || 1), { credentials: 'same-origin' }).then(r => r.ok ? r.json() : []).then(poser, () => poser([]));
+</script>
+</body>
+</html>

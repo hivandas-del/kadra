@@ -15,3 +15,9 @@ video/
 demo-015.json
 # Compte SARL DAS de la démo (coordonnées et tampon d’un vrai artisan) : reste sur le PC
 demo-das.json
+
+# Film : rendus et base de la d�mo des captures
+film/out/
+/DEVIS-029.pdf
+# Musique Pixabay : pas de redistribution du fichier seul
+film/public/musique.mp3

@@ -1,0 +1,56 @@
+[
+ {
+  "scene": 0,
+  "debut": 12,
+  "duree": 4.344,
+  "fichier": "voix/01.mp3"
+ },
+ {
+  "scene": 1,
+  "debut": 14,
+  "duree": 1.92,
+  "fichier": "voix/02.mp3"
+ },
+ {
+  "scene": 2,
+  "debut": 20,
+  "duree": 3.072,
+  "fichier": "voix/03.mp3"
+ },
+ {
+  "scene": 3,
+  "debut": 18,
+  "duree": 4.464,
+  "fichier": "voix/04.mp3"
+ },
+ {
+  "scene": 4,
+  "debut": 40,
+  "duree": 5.496,
+  "fichier": "voix/05.mp3"
+ },
+ {
+  "scene": 5,
+  "debut": 20,
+  "duree": 2.328,
+  "fichier": "voix/06.mp3"
+ },
+ {
+  "scene": 6,
+  "debut": 18,
+  "duree": 4.704,
+  "fichier": "voix/07.mp3"
+ },
+ {
+  "scene": 7,
+  "debut": 14,
+  "duree": 1.872,
+  "fichier": "voix/08.mp3"
+ },
+ {
+  "scene": 8,
+  "debut": 22,
+  "duree": 4.536,
+  "fichier": "voix/09.mp3"
+ }
+]

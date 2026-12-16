@@ -79,6 +79,7 @@ if (!cols('users').includes('langue')) db.exec('ALTER TABLE users ADD COLUMN lan
 if (!cols('users').includes('bac')) db.exec('ALTER TABLE users ADD COLUMN bac INTEGER');
 if (!cols('comptes').includes('bac')) db.exec('ALTER TABLE comptes ADD COLUMN bac INTEGER');
 if (!cols('users').includes('langue2')) db.exec('ALTER TABLE users ADD COLUMN langue2 TEXT'); // 2e langue du micro (pastille), NULL = une seule langue
+if (!cols('users').includes('accueil')) db.exec('ALTER TABLE users ADD COLUMN accueil TEXT'); // cases de la page Plus de l'appli, JSON [{k, t}], NULL = composition par défaut
 if (!cols('payments').includes('ref')) db.exec('ALTER TABLE payments ADD COLUMN ref TEXT');
 if (!cols('rdv').includes('rappel_le')) db.exec('ALTER TABLE rdv ADD COLUMN rappel_le TEXT');
 for (const [c, def] of [['sens', "TEXT DEFAULT 'envoye'"], ['de', 'TEXT'], ['message_id', 'TEXT'], ['client_id', 'INTEGER'], ['lu', 'INTEGER DEFAULT 1'], ['rdv_vu', 'INTEGER DEFAULT 0']]) if (!cols('emails').includes(c)) db.exec(`ALTER TABLE emails ADD COLUMN ${c} ${def}`);
@@ -90,6 +91,9 @@ CREATE INDEX IF NOT EXISTS notes_compte ON notes(compte_id);
 -- fichier = data URL (la colonne ne doit pas s'appeler data : parseRow la lirait comme du JSON)
 CREATE TABLE IF NOT EXISTS demandes_modele (id INTEGER PRIMARY KEY, compte_id INTEGER REFERENCES comptes(id) ON DELETE CASCADE,
   user_email TEXT, nom TEXT, fichier TEXT NOT NULL, message TEXT, statut TEXT DEFAULT 'nouvelle', template_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+-- « Je n'y arrive pas » en branchant la boîte mail : l'équipe Kadra rappelle l'artisan (page Kadra)
+CREATE TABLE IF NOT EXISTS aides (id INTEGER PRIMARY KEY, compte_id INTEGER REFERENCES comptes(id) ON DELETE CASCADE,
+  user_email TEXT, boite TEXT, tel TEXT, message TEXT, erreur TEXT, fait INTEGER DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 -- photos jointes à la dictée d'un devis (pièce, plan) ; copiées dans les photos du chantier quand il est créé
 CREATE TABLE IF NOT EXISTS doc_photos (id INTEGER PRIMARY KEY, compte_id INTEGER REFERENCES comptes(id) ON DELETE CASCADE,
   document_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE, image TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP);
@@ -103,6 +107,12 @@ CREATE TABLE IF NOT EXISTS imports (id INTEGER PRIMARY KEY, compte_id INTEGER RE
 db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS emails_msgid ON emails(compte_id, message_id);
 CREATE UNIQUE INDEX IF NOT EXISTS payments_ref ON payments(ref);
 ${['clients', 'catalog', 'templates', 'chantiers', 'documents', 'payments', 'emails', 'rdv', 'photos', 'depenses'].map(t => `CREATE INDEX IF NOT EXISTS ${t}_compte ON ${t}(compte_id);`).join('\n')}`);
+// Carte des visites : adresse (minuscules, espaces simples) → coordonnées, gardées ici (lat NULL = adresse introuvable). Une adresse changée = autre clé.
+db.exec('CREATE TABLE IF NOT EXISTS geo (adresse TEXT PRIMARY KEY, lat REAL, lon REAL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)');
+// Date où l'artisan a donné l'avancement d'un chantier pour la dernière fois, même inchangé (Kadra redemande au bout de 7 jours).
+if (!cols('chantiers').includes('avancement_le')) db.exec('ALTER TABLE chantiers ADD COLUMN avancement_le TEXT');
+db.exec(`DROP TRIGGER IF EXISTS chantiers_avancement;
+CREATE TRIGGER IF NOT EXISTS chantiers_avancement_le AFTER UPDATE OF avancement ON chantiers BEGIN UPDATE chantiers SET avancement_le=CURRENT_TIMESTAMP WHERE id=new.id; END`);
 
 const all = (sql, ...p) => db.prepare(sql).all(...p).map(parseRow);
 const get = (sql, ...p) => parseRow(db.prepare(sql).get(...p));
@@ -175,13 +185,13 @@ const VIEWS = {
     (SELECT mode FROM payments p WHERE p.document_id=d.id ORDER BY p.date DESC, p.id DESC LIMIT 1) mode_paie,
     (SELECT COALESCE(SUM(-a.total_ttc),0) FROM documents a WHERE a.parent_id=d.id AND a.kind='avoir' AND a.numero IS NOT NULL) avoirs
     FROM documents d LEFT JOIN clients c ON c.id=d.client_id) x`,
-  chantiers: `SELECT ch.*, c.nom client_nom, c.email client_email, dv.numero devis_numero, COALESCE(dv.total_ttc,0) budget, COALESCE(dv.total_ht,0) budget_ht,
+  chantiers: `SELECT ch.*, c.nom client_nom, c.email client_email, c.adresse client_adresse, c.tel client_tel, dv.numero devis_numero, COALESCE(dv.total_ttc,0) budget, COALESCE(dv.total_ht,0) budget_ht,
     (SELECT COALESCE(ROUND(SUM(x.ttc - x.tva), 2),0) FROM depenses x WHERE x.chantier_id=ch.id) depenses,
     (SELECT COALESCE(SUM(total_ttc),0) FROM documents f WHERE f.type='facture' AND f.kind!='avoir' AND f.numero IS NOT NULL AND f.chantier_id=ch.id) facture,
     (SELECT COALESCE(SUM(p.montant),0) FROM payments p JOIN documents f ON f.id=p.document_id WHERE f.chantier_id=ch.id) encaisse,
     (SELECT ph.id FROM photos ph WHERE ph.chantier_id=ch.id ORDER BY ph.id DESC LIMIT 1) photo_id
     FROM chantiers ch LEFT JOIN clients c ON c.id=ch.client_id LEFT JOIN documents dv ON dv.id=ch.devis_id`,
-  rdv: `SELECT r.*, c.nom client_nom, c.tel client_tel, ch.nom chantier_nom, (SELECT sujet FROM emails e WHERE e.id=r.email_id) email_sujet
+  rdv: `SELECT r.*, c.nom client_nom, c.tel client_tel, c.adresse client_adresse, ch.nom chantier_nom, (SELECT sujet FROM emails e WHERE e.id=r.email_id) email_sujet
     FROM rdv r LEFT JOIN clients c ON c.id=r.client_id LEFT JOIN chantiers ch ON ch.id=r.chantier_id`,
   notes: `SELECT n.*, COALESCE(n.client_id, ch.client_id) cli, c.nom client_nom, ch.nom chantier_nom
     FROM notes n LEFT JOIN chantiers ch ON ch.id=n.chantier_id LEFT JOIN clients c ON c.id=COALESCE(n.client_id, ch.client_id)`,
@@ -332,13 +342,23 @@ const mailer = process.env.SMTP_HOST && nodemailer.createTransport({
   auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
 });
 const fillMail = (tpl, v) => String(tpl).replace(/\{(\w+)\}/g, (m, k) => (k in v ? v[k] : m));
-async function sendMail(cid, { to, sujet, corps, document_id = null, chantier_id = null, client_id = null, joindre = null, reponseA = null }) {
+// Fichiers joints par l'artisan (appli mobile) : [{ nom, type, data en base64 }], 5 au plus, 15 Mo en tout.
+function fichiersMail(f) {
+  if (f == null) return [];
+  if (!Array.isArray(f) || f.length > 5) throw httpErr(400, '5 pièces jointes au plus.');
+  const out = f.map(x => ({ nom: String(x?.nom || 'fichier').slice(0, 200), type: /^[\w.+-]+\/[\w.+-]+$/.test(x?.type) ? x.type : 'application/octet-stream', data: Buffer.from(String(x?.data || ''), 'base64') }));
+  if (out.some(x => !x.data.length)) throw httpErr(400, 'Pièce jointe vide.');
+  if (out.reduce((n, x) => n + x.data.length, 0) > 15e6) throw httpErr(400, 'Pièces jointes trop lourdes (15 Mo en tout).');
+  return out;
+}
+async function sendMail(cid, { to, sujet, corps, document_id = null, chantier_id = null, client_id = null, joindre = null, reponseA = null, fichiers = [] }) {
   const s = settings(cid);
   let statut = 'simulé (SMTP non configuré)', attachments = [], mid = null;
   if (joindre) {
     try { attachments = [{ filename: pdfName(joindre), content: await docPdf(joindre) }]; }
     catch (e) { statut += ', PDF non joint : ' + e.message; }
   }
+  attachments.push(...fichiers.map(f => ({ filename: f.nom, content: f.data, contentType: f.type })));
   // Boîte de l'artisan branchée : envoyé depuis son adresse (même mot de passe que pour lire) ; sinon, ou si elle refuse, par celle de Kadra
   const smtp = s.imap_host && s.imap_user && s.imap_pass && smtpDe(s.imap_host);
   const envois = [smtp && [nodemailer.createTransport({ host: smtp[0], port: smtp[1], secure: smtp[1] === 465, auth: { user: s.imap_user, pass: s.imap_pass } }), s.imap_user],
@@ -349,11 +369,12 @@ async function sendMail(cid, { to, sujet, corps, document_id = null, chantier_id
     try {
       mid = (await t.sendMail({ from: { name: s.nom, address: de }, replyTo: s.email || undefined, to, subject: sujet, text: corps, attachments,
         ...(reponseA && { inReplyTo: reponseA, references: reponseA }) })).messageId || null;
-      statut = attachments.length ? 'envoyé avec PDF' : 'envoyé';
+      statut = joindre && attachments.length ? 'envoyé avec PDF' : 'envoyé';
       break;
     } catch (e) { statut = 'échec : ' + e.message; }
   }
-  run('INSERT INTO emails (compte_id, a, sujet, corps, statut, document_id, chantier_id, client_id, message_id) VALUES (?,?,?,?,?,?,?,?,?)', cid, to || '', sujet, corps, statut, document_id, chantier_id, client_id, mid);
+  const eid = Number(run('INSERT INTO emails (compte_id, a, sujet, corps, statut, document_id, chantier_id, client_id, message_id) VALUES (?,?,?,?,?,?,?,?,?)', cid, to || '', sujet, corps, statut, document_id, chantier_id, client_id, mid).lastInsertRowid);
+  for (const f of fichiers) run('INSERT INTO pieces (compte_id, email_id, nom, type, taille, data) VALUES (?,?,?,?,?,?)', cid, eid, f.nom, f.type, f.data.length, f.data);
   return statut;
 }
 function docMailVars(d) {
@@ -371,11 +392,17 @@ function chantierMailVars(ch) {
     reste: eur(ch.budget - ch.encaisse), date_fin: ch.date_fin_prevue ? new Date(ch.date_fin_prevue).toLocaleDateString('fr-FR') : '', entreprise: settings(ch.compte_id).nom,
   };
 }
-async function relancer(d) {
+// Texte de la relance, relu (et modifiable) dans l'appli avant l'envoi.
+function relanceMail(d) {
   const s = settings(d.compte_id), facture = d.type === 'facture';
+  return { to: d.data.client?.email || d.client_email || '', sujet: facture ? `Relance : facture ${d.numero}` : `Votre devis ${d.numero}`,
+    corps: fillMail(facture ? s.mail_relance_facture : s.mail_relance_devis, docMailVars(d)) };
+}
+async function relancer(d, perso = {}) {
+  const m = relanceMail(d);
   const statut = await sendMail(d.compte_id, {
-    to: d.data.client?.email || d.client_email, sujet: facture ? `Relance : facture ${d.numero}` : `Votre devis ${d.numero}`,
-    corps: fillMail(facture ? s.mail_relance_facture : s.mail_relance_devis, docMailVars(d)), document_id: d.id, joindre: d,
+    to: perso.to?.trim() || m.to, sujet: perso.sujet?.trim() || m.sujet, corps: perso.corps?.trim() || m.corps,
+    document_id: d.id, client_id: d.client_id || null, joindre: d, fichiers: fichiersMail(perso.fichiers),
   });
   run('UPDATE documents SET relances=relances+1, derniere_relance=? WHERE id=?', new Date().toISOString(), d.id);
   return statut;
@@ -428,7 +455,7 @@ const estPub = m => /^(list-unsubscribe|list-id):|^precedence:\s*(bulk|list|junk
   || /^(no-?reply|ne-?pas-?repondre|newsletters?|marketing|promo)[^@]*@/i.test(m.envelope?.from?.[0]?.address || '');
 async function releverBoite(cid) {
   const s = settings(cid);
-  if (!s.imap_host || !s.imap_user || !s.imap_pass || enCours.has(cid)) return 0;
+  if (!s.imap_host || !s.imap_user || !s.imap_pass || enCours.has(cid) || !aPro(cid)) return 0; // boîte mail branchée : formule Pro
   const clients = new Map(all("SELECT id, lower(email) e FROM clients WHERE compte_id=? AND email<>''", cid).map(c => [c.e.trim(), c.id]));
   if (!clients.size) return 0;
   enCours.add(cid);
@@ -538,6 +565,7 @@ async function tacheHoraire() {
   run('DELETE FROM resets WHERE expires < ?', new Date().toISOString());
   try { sauvegarde(); } catch (e) { console.error('Sauvegarde :', e.message); }
   for (const { id } of all('SELECT id FROM comptes WHERE bac IS NULL')) { // pas les comptes d'exemple : ni relance, ni résumé, ni appel à Claude
+    if (!formule(id)) continue; // essai fini sans formule : Kadra ne travaille plus pour ce compte
     await relances(id).catch(console.error);
     await resumeMatin(id).catch(console.error);
     await rappelsRdv(id).catch(console.error);
@@ -660,7 +688,7 @@ ${prompt}`;
       p.stdin.end(prompt);
     });
     const u = out.usage; // jetons de l'appel, pour suivre ce que l'IA consomme
-    if (u) console.log(`IA Claude Code ${args[args.indexOf('--model') + 1] || 'par défaut'} : ${u.input_tokens + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0)} entrée, ${u.output_tokens} sortie${out.total_cost_usd ? ` (≈ ${out.total_cost_usd.toFixed(3)} $ au prix de l'API)` : ''}`);
+    if (u) console.log(`IA Claude Code ${args.includes('--model') ? args[args.indexOf('--model') + 1] : 'par défaut'} : ${u.input_tokens + (u.cache_read_input_tokens || 0) + (u.cache_creation_input_tokens || 0)} entrée, ${u.output_tokens} sortie${out.total_cost_usd ? ` (≈ ${out.total_cost_usd.toFixed(3)} $ au prix de l'API)` : ''}`);
     if (out.is_error || !out.structured_output) {
       const msg = String(out.result || out.subtype || '');
       if (/login|log in|auth|api key/i.test(msg)) throw httpErr(503, 'Compte Claude non connecté : lancez « claude » dans un terminal puis /login.');
@@ -671,9 +699,12 @@ ${prompt}`;
   }
 }
 
+const PRIX_API = { opus: [4, 20, 0.2], sonnet: [2, 10, 0.1], haiku: [0.1, 0.5, 0.01] };
+let depenseApi = 0;
 async function askApi(system, prompt, schema, fichier, onPartial, opts = {}) {
   const blocks = [].concat(fichier || []).map(f => ({ type: f.type === 'application/pdf' ? 'document' : 'image', source: { type: 'base64', media_type: f.type, data: f.data } }));
-  // mêmes choix qu'avec Claude Code : Haiku pour « Parler à Kadra », Sonnet pour recopier des documents (coût ÷ 40 et ÷ 2)
+  // mêmes choix qu'avec Claude Code : Haiku pour « Parler à Kadra », les rendez-vous et l'import en texte (coût ÷ 40) ;
+  // Opus seulement pour reproduire un modèle (aiTemplate) ; Sonnet effort bas pour tout le reste (coût ÷ 2, mesuré le 2026-11-28)
   const model = process.env.CLAUDE_MODEL || (opts.modele === 'haiku' ? 'claude-haiku-5-5' : opts.rapide ? 'claude-sonnet-5-5' : MODEL);
   const params = {
     model, max_tokens: 16000, system,
@@ -685,7 +716,12 @@ async function askApi(system, prompt, schema, fichier, onPartial, opts = {}) {
     ? await ai().beta.messages.stream(params).on('text', (_, snapshot) => onPartial(snapshot)).finalMessage()
     : await ai().beta.messages.create(params);
   const u = msg.usage; // journal du coût réel, pour vérifier la prévision
-  console.log(`IA ${model} : ${u.input_tokens + (u.cache_read_input_tokens || 0)} entrée, ${u.output_tokens} sortie`);
+  // $ par million de jetons : [entrée, sortie, lecture du cache] (prix Anthropic de novembre 2026)
+  // ponytail: prix du modèle demandé ; un repli sur un autre modèle (fallbacks) est compté au même prix
+  const [pe, ps, pc] = PRIX_API[Object.keys(PRIX_API).find(k => model.includes(k))] || PRIX_API.opus;
+  const usd = (u.input_tokens * pe + (u.cache_creation_input_tokens || 0) * pe * 1.25 + (u.cache_read_input_tokens || 0) * pc + u.output_tokens * ps) / 1e6;
+  depenseApi += usd;
+  console.log(`IA ${model} : ${u.input_tokens + (u.cache_read_input_tokens || 0)} entrée, ${u.output_tokens} sortie, ${usd.toFixed(4)} $ (total depuis le lancement : ${depenseApi.toFixed(3)} $)`);
   if (msg.stop_reason === 'refusal') throw httpErr(422, 'La demande a été refusée par l’IA.');
   if (msg.stop_reason === 'max_tokens') throw httpErr(422, 'Réponse de l’IA trop longue : découpez la dictée.');
   return JSON.parse(msg.content.filter(b => b.type === 'text').map(b => b.text).join(''));
@@ -726,7 +762,17 @@ function prixPasses(cid, catalog, sauf) {
   }
   return [...vus.values()];
 }
-const PHOTO = /^data:image\/(jpeg|png|webp);base64,([\w+/=]+)$/;
+// Catalogue et prix passés : seules les prestations dont un mot revient dans la dictée partent chez Claude
+// (avant : jusqu'à 500 lignes à chaque phrase de l'aperçu en direct). Petite liste = envoyée entière.
+// ponytail: mots comparés sur leurs 6 premières lettres sans accent ; un synonyme (« douche » / « receveur ») passe à côté.
+const MOTS_VIDES = new Set(['pour', 'dans', 'avec', 'sans', 'chez', 'plus', 'pose', 'poser', 'fourni', 'compri', 'metre', 'metres', 'carre', 'carres', 'euro', 'euros', 'faire', 'mettre', 'cette', 'votre', 'toute', 'tout', 'tous', 'avoir', 'aussi', 'ensemb', 'forfai', 'lineai']);
+const racines = t => new Set(sansAccent(t).split(/[^a-z0-9]+/).map(w => w.slice(0, 6)).filter(w => w.length >= 4 && !MOTS_VIDES.has(w)));
+function utiles(liste, texte, max = 40) {
+  if (liste.length <= max) return liste;
+  const r = racines(texte);
+  return liste.filter(x => [...racines(x.designation)].some(w => r.has(w)));
+}
+const PHOTO =/^data:image\/(jpeg|png|webp);base64,([\w+/=]+)$/;
 
 // ---------- Kadra apprend la façon d'écrire de l'artisan, sans qu'il ait à l'expliquer ----------
 // Matière : ses devis envoyés (et, quand Kadra les avait rédigés, ce que l'artisan a corrigé : data.ia = la version de Kadra)
@@ -760,15 +806,19 @@ Règles :
 - Ne reprends pas une habitude de la liste « refusées par l'artisan ».
 - 12 habitudes au plus par liste ; liste vide si rien de net.`;
 async function apprendreStyle(cid, force) {
+  if (!aPro(cid)) return settings(cid).style; // « écrit comme vous » : formule Pro
   const s = settings(cid), m = matiereStyle(cid);
-  if (!force && (s.style?.sig === m.sig || (m.devis.length < 2 && m.mails.length < 2))) return s.style;
+  // relu tout seul après 5 nouveaux devis ou e-mails, ou une semaine après la dernière fois (avant : à chaque devis envoyé)
+  const [d0, m0] = String(s.style?.sig || '0/0').split('/').map(Number), [d1, m1] = m.sig.split('/').map(Number);
+  const recent = s.style && d1 - d0 < 5 && m1 - m0 < 5 && Date.now() - Date.parse(s.style.le) < 7 * 864e5;
+  if (!force && (s.style?.sig === m.sig || recent || (m.devis.length < 2 && m.mails.length < 2))) return s.style;
   if (!m.devis.length && !m.mails.length) throw httpErr(400, 'Kadra apprend à partir de vos devis envoyés et de vos e-mails : envoyez d’abord quelques devis.');
   const refuses = s.style?.refuses || [];
   const out = await askClaude(STYLE_SYSTEM, [
     m.devis.length ? `Ses devis :\n${JSON.stringify(m.devis)}` : 'Aucun devis envoyé pour l’instant.',
     m.mails.length ? `Ses e-mails écrits par lui-même :\n${JSON.stringify(m.mails)}` : 'Aucun e-mail écrit par lui-même.',
     refuses.length ? `Habitudes refusées par l'artisan (ne pas les remettre) :\n${refuses.map(r => '- ' + r).join('\n')}` : '',
-  ].filter(Boolean).join('\n\n'), STYLE_SCHEMA);
+  ].filter(Boolean).join('\n\n'), STYLE_SCHEMA, null, null, { rapide: true }); // Sonnet : mêmes habitudes qu'Opus (Haiku en invente)
   const style = { devis: out.devis.slice(0, 12), mails: out.mails.slice(0, 12), sig: m.sig, le: new Date().toISOString(), refuses };
   saveSettings(cid, { style });
   return style;
@@ -781,7 +831,8 @@ const habitudes = (s, quoi) => [
 
 // Devis rédigé pendant la dictée (aperçu) : « Rédiger le devis » le reprend tel quel si la dictée n'a pas changé.
 const apercus = new Map(); // cid → { cle, p }
-async function aiDevis({ transcript, lang, doc_id, base_id, photos = [], apercu, exemple }, cid, onApercu) {
+// brut : onApercu reçoit le devis partiel lui-même (la fiche ouverte le dessine avec sa mise en page), pas du HTML.
+async function aiDevis({ transcript, lang, doc_id, base_id, photos = [], apercu, exemple, brut }, cid, onApercu) {
   if (!Array.isArray(photos) || photos.length > 4 || photos.some(p => !PHOTO.test(p) || p.length > 6e6)) throw httpErr(400, 'Photos illisibles (4 au plus, JPEG ou PNG).');
   if (!transcript?.trim() && !photos.length) throw httpErr(400, 'Dictée vide.');
   const s = settings(cid);
@@ -795,7 +846,7 @@ async function aiDevis({ transcript, lang, doc_id, base_id, photos = [], apercu,
     const p = partialJSON(json);
     if (!p) return;
     vu = Date.now();
-    onApercu(rendu(p));
+    onApercu(brut ? p : rendu(p));
   });
   const cle = JSON.stringify([transcript?.trim(), lang, doc_id, base_id, photos.map(p => p.length + p.slice(-40))]);
   let a = apercus.get(cid);
@@ -805,16 +856,19 @@ async function aiDevis({ transcript, lang, doc_id, base_id, photos = [], apercu,
     const strip = d => { const { questions, dictees, ia, ...rest } = d.data; return rest; };
     const exemples = all(`SELECT numero, data FROM documents WHERE compte_id=? AND ${DEVIS_FAITS} AND id IS NOT ? ORDER BY id DESC LIMIT 2`, cid, current?.id ?? null)
       .map(d => ({ devis: d.numero, objet: d.data.objet, lignes: compact(d.data.lignes).slice(0, 40) }));
+    // dictée + lignes du devis modifié : ce qui peut avoir besoin d'un prix (devis d'après photo seule : tout part)
+    const texte = [transcript, ...((current || base)?.data.lignes || []).map(l => l.designation)].join(' ');
+    const garder = l => (transcript?.trim() ? utiles(l, texte) : l);
     a = { cle, p: askClaude(devisSystem(s), [
       `Langue principale de l'artisan (réglage de la reconnaissance vocale) : ${lang || 'fr-FR'}. La dictée peut mélanger d'autres langues.`,
-      `Catalogue de prix de l'entreprise :\n${JSON.stringify(catalog)}`,
-      `Prix de vos devis passés (dernier prix pratiqué ; signe = devis accepté ; fois = nombre de devis) :\n${JSON.stringify(prixPasses(cid, catalog, current?.id))}`,
+      `Catalogue de prix de l'entreprise (prestations qui ressemblent à la dictée) :\n${JSON.stringify(garder(catalog))}`,
+      `Prix de vos devis passés (dernier prix pratiqué ; signe = devis accepté ; fois = nombre de devis) :\n${JSON.stringify(garder(prixPasses(cid, catalog, current?.id)))}`,
       habitudes(s, 'devis'),
       exemples.length ? `Ses derniers devis (modèles de rédaction à imiter, pas à recopier) :\n${JSON.stringify(exemples)}` : '',
       current ? `Devis actuel :\n${JSON.stringify(strip(current))}` : base ? `Modèle de base :\n${JSON.stringify(strip(base))}` : '',
       photos.length ? `${photos.length} photo(s) jointe(s) du chantier ou d'un plan.` : '',
       `Dictée :\n${transcript?.trim() || '(aucune : fais le devis d’après les photos)'}`,
-    ].filter(Boolean).join('\n\n'), DEVIS_SCHEMA, photos.length ? photos.map((p, i) => ({ type: 'image/' + PHOTO.exec(p)[1], data: PHOTO.exec(p)[2], nom: 'photo' + (i + 1) })) : null, partiel, { chaud: true }) };
+    ].filter(Boolean).join('\n\n'), DEVIS_SCHEMA, photos.length ? photos.map((p, i) => ({ type: 'image/' + PHOTO.exec(p)[1], data: PHOTO.exec(p)[2], nom: 'photo' + (i + 1) })) : null, partiel, { chaud: true, rapide: true }) }; // Sonnet effort bas : 14 → 7 s, mêmes montants qu'Opus (mesuré le 2026-11-28, dictée FR et TR mélangé)
     if (apercu) { apercus.set(cid, a); a.p.catch(() => apercus.get(cid) === a && apercus.delete(cid)); }
   }
   const out = await a.p;
@@ -825,6 +879,7 @@ async function aiDevis({ transcript, lang, doc_id, base_id, photos = [], apercu,
   if (exemple && !current) data.exemple = true; // devis de la visite guidée (voir prepareDoc)
   data.ia = iaLignes(data.lignes); // ce que Kadra a proposé : comparé plus tard au devis envoyé, pour apprendre des corrections
   const doc = current ? update('documents', current.id, { data: { ...current.data, ...data } }, cid) : insert('documents', { type: 'devis', template_id: base?.template_id, data }, cid);
+  if (!current) compterDicte(cid); // seul un devis créé à la voix compte (ni les aperçus, ni une modification) ; celui de la visite aussi (exemple vient du navigateur)
   for (const p of photos) run('INSERT INTO doc_photos (compte_id, document_id, image) VALUES (?,?,?)', cid, doc.id, p);
   return doc;
 }
@@ -859,7 +914,7 @@ async function aiMail({ consigne, reponse_a, actuel }, c, user, cid) {
     orig ? `E-mail auquel répondre :\nSujet : ${orig.sujet}\n${orig.corps}` : '',
     actuel?.trim() ? `Réponse déjà écrite (garde-la et modifie-la selon la consigne, sauf si la consigne demande autre chose) :\n${String(actuel).slice(0, 4000)}` : '',
     `Consigne de l'artisan :\n${consigne}`,
-  ].filter(Boolean).join('\n\n'), MAIL_SCHEMA, null, null, { chaud: true }); // pas Haiku : il invente des disponibilités
+  ].filter(Boolean).join('\n\n'), MAIL_SCHEMA, null, null, { chaud: true, rapide: true }); // Sonnet (7 → 3 s, même qualité) ; pas Haiku : il invente des disponibilités
 }
 
 // ---------- Rendez-vous repérés dans les e-mails ----------
@@ -879,7 +934,7 @@ async function extraireRdv(mails, cid) {
   if (!mails.length) return [];
   const out = await askClaude(RDV_SYSTEM, [`Aujourd'hui : ${today()}.`, ...mails.map(m => `[e-mail ${m.id}] envoyé le ${m.created_at}, ${m.sens === 'recu' ? `du client ${m.client_nom || m.de} à l'artisan` : `de l'artisan au client ${m.client_nom || m.a}`}
 Sujet : ${m.sujet}
-${String(m.corps).slice(0, 2000)}`)].join('\n\n'), RDV_SCHEMA);
+${String(m.corps).slice(0, 2000)}`)].join('\n\n'), RDV_SCHEMA, null, null, { modele: 'haiku' });
   const par = new Map(mails.map(m => [m.id, m])), hh = t => (/^\d{2}:\d{2}$/.test(t) ? t : '');
   return out.rdv.filter(r => par.has(r.email_id) && /^\d{4}-\d{2}-\d{2}$/.test(r.date)).map(r => {
     const m = par.get(r.email_id), debut = r.date + (hh(r.heure) && 'T' + hh(r.heure));
@@ -889,16 +944,20 @@ ${String(m.corps).slice(0, 2000)}`)].join('\n\n'), RDV_SCHEMA);
       client_id: m.cli, chantier_id: chs.length === 1 ? chs[0].id : null, email_id: m.id };
   });
 }
+// Un e-mail sans jour, heure ni date n'a pas de rendez-vous : marqué vu sans passer par Claude.
+// ponytail: français, anglais, turc et portugais ; une autre langue passe à côté (le bouton « Ajouter à l'agenda » de l'e-mail reste).
+const JOUR_RX = /\b(lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche|demain|aujourd|ce soir|ce matin|janvier|fevrier|mars|avril|mai|juin|juillet|aout|septembre|octobre|novembre|decembre|monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|today|pazartesi|sali|carsamba|persembe|cuma|cumartesi|pazar|yarin|bugun|saat|segunda|terca|quarta|quinta|sexta|sabado|domingo|amanha|hoje)\b|\b\d{1,2} ?h(\d{2})?\b|\b\d{1,2}[:/.]\d{2}\b/;
+const parleDunJour = m => JOUR_RX.test(sansAccent(`${m.sujet} ${m.corps}`).replace(/ı/g, 'i'));
 // Lit les e-mails pas encore vus (60 derniers jours, échanges réels avec un client) et propose leurs rendez-vous dans l'agenda.
 const rdvEnCours = new Set();
 async function chercherRdv(cid) {
-  if (rdvEnCours.has(cid)) return 0;
+  if (rdvEnCours.has(cid) || !aPro(cid)) return 0; // rendez-vous trouvés dans les e-mails : formule Pro
   rdvEnCours.add(cid);
   try {
     const mails = all(`${MAILS} WHERE x.rdv_vu=0 AND x.cli IS NOT NULL AND (x.sens='recu' OR (x.document_id IS NULL AND x.chantier_id IS NULL))
       AND x.created_at >= datetime('now','-60 days') ORDER BY x.created_at DESC LIMIT 30`, cid);
     let n = 0;
-    for (const r of await extraireRdv(mails, cid)) {
+    for (const r of await extraireRdv(mails.filter(parleDunJour), cid)) {
       if (r.debut.slice(0, 10) < today() || get('SELECT id FROM rdv WHERE compte_id=? AND debut=? AND (email_id=? OR client_id IS ?)', cid, r.debut, r.email_id, r.client_id)) continue;
       insert('rdv', { ...r, statut: 'propose' }, cid); n++;
     }
@@ -1114,7 +1173,7 @@ function dashboard(cid) {
     devis_a_relancer: devis.filter(d => d.statut === 'envoye'),
     chantiers: ouverts,
     rdv: all(`SELECT * FROM (${scoped('rdv', cid)}) WHERE statut='confirme' AND debut >= ? AND debut < ? ORDER BY debut LIMIT 6`, t, addDays(t, 8)),
-    mails: all(`SELECT x.id, x.de, x.sujet, substr(x.corps, 1, 140) apercu, x.created_at, x.client_nom FROM (${MAILS}) x WHERE x.sens='recu' AND x.lu=0 ORDER BY x.created_at DESC LIMIT 4`, cid),
+    mails: all(`SELECT x.id, x.cli, x.de, x.sujet, substr(x.corps, 1, 140) apercu, x.created_at, x.client_nom FROM (${MAILS}) x WHERE x.sens='recu' AND x.lu=0 ORDER BY x.created_at DESC LIMIT 4`, cid),
     rdv_prop: all(`SELECT r.id, r.titre, r.debut, r.lieu, c.nom client_nom FROM (${scoped('rdv', cid)}) r LEFT JOIN clients c ON c.id=r.client_id WHERE r.statut='propose' AND r.debut >= ? ORDER BY r.debut LIMIT 10`, t),
     fait: faitAujourdhui(cid),
     ...compteurs(cid),
@@ -1209,7 +1268,7 @@ Règles :
 - S'il y a trop peu de données, dis-le dans un seul conseil « general ».`;
 async function aiAnalyse(cid) {
   const { conseils, ca, ...chiffres } = analyse(cid);
-  const out = await askClaude(ANALYSE_SYSTEM, `Aujourd'hui : ${today()}.\n\n${JSON.stringify(chiffres)}`, ANALYSE_SCHEMA);
+  const out = await askClaude(ANALYSE_SYSTEM, `Aujourd'hui : ${today()}.\n\n${JSON.stringify(chiffres)}`, ANALYSE_SCHEMA, null, null, { rapide: true });
   const r = { le: new Date().toISOString(), conseils: out.conseils };
   saveSettings(cid, { analyse_conseils: r });
   return r;
@@ -1227,11 +1286,13 @@ const checkPw = (pw, stored) => {
 };
 const sha = t => crypto.createHash('sha256').update(t).digest('hex');
 const SECURE = PUBLIC_URL.startsWith('https');
-const sidOf = req => /(?:^|;\s*)sid=([a-f0-9]{64})/.exec(req.headers.cookie || '')?.[1];
+// Appli mobile : même session, envoyée en « Authorization: Bearer » (jamais envoyé tout seul par un navigateur : pas de risque CSRF).
+const sidOf = req => /(?:^|;\s*)sid=([a-f0-9]{64})/.exec(req.headers.cookie || '')?.[1] || /^Bearer ([a-f0-9]{64})$/.exec(req.headers.authorization || '')?.[1];
 function openSession(ctx, userId) {
   const token = crypto.randomBytes(32).toString('hex');
   run('INSERT INTO sessions VALUES (?,?,?)', sha(token), userId, new Date(Date.now() + 30 * 864e5).toISOString());
   ctx.headers['Set-Cookie'] = `sid=${token}; HttpOnly; SameSite=Lax; Path=/; Max-Age=2592000${SECURE ? '; Secure' : ''}`;
+  return ctx.req.headers['x-kadra-app'] ? token : undefined; // jeton rendu à l'appli seulement (le site garde le cookie HttpOnly)
 }
 const userOf = req => {
   const token = sidOf(req);
@@ -1243,7 +1304,22 @@ function limiter(req) { const e = essais.get(req.socket.remoteAddress); if (fene
 const echec = req => { const ip = req.socket.remoteAddress, e = essais.get(ip); essais.set(ip, { n: fenetre(e) ? e.n + 1 : 1, t: fenetre(e) ? e.t : Date.now() }); };
 const validPw = pw => { if (String(pw || '').length < 8) throw httpErr(400, 'Mot de passe : 8 caractères minimum.'); return pw; };
 const validEmail = e => { if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e || '')) throw httpErr(400, 'Adresse e-mail invalide.'); return e.trim(); };
-const admin = user => { if (user.role !== 'admin') throw httpErr(403, 'Réservé à l’administrateur du compte.'); };
+const admin = user => { if (user.role !== 'admin') throw httpErr(403, 'Réservé au patron du compte.'); };
+// Rôles : admin = patron (tout) ; membre = employé (devis, chantiers, clients, agenda, notes, dépenses, règlements reçus ;
+// pas les factures, les réglages ni les suppressions) ; lecture = consulte seulement. Contrôlé une fois ici, pour toutes les routes.
+const ROLES = { admin: 'Patron', membre: 'Employé', lecture: 'Lecture seule' };
+function droits(user, cid, m, chemin, body) {
+  if (m === 'GET' || user.role === 'admin' || user.bac || /^\/api\/(auth|me|mails\/lus|presentation)(\/|$)/.test(chemin)) return; // bac = entreprise d'exemple de la visite
+  if (user.role === 'lecture') throw httpErr(403, 'Votre accès est en lecture seule : demandez au patron pour modifier.');
+  const patron = quoi => { throw httpErr(403, `${quoi} : réservé au patron du compte.`); };
+  const [, t, id, act] = chemin.match(/^\/api\/([\w-]+)(?:\/(\d+))?(?:\/([\w-]+))?/) || [];
+  if (t === 'settings' && Object.keys(body).some(k => k !== 'retouches')) patron('Les réglages de l’entreprise'); // retouches = colonne alignée / logo déplacé depuis un devis
+  if (['style', 'imports', 'templates', 'demandes-modele'].includes(t) || chemin === '/api/boite/brancher') patron('Ce réglage');
+  if (m === 'DELETE' && ['documents', 'clients', 'chantiers', 'payments'].includes(t)) patron('La suppression');
+  const doc = t === 'documents' && id ? id : t === 'ai' && body.doc_id;
+  if ((t === 'documents' && (['facture', 'avoir'].includes(act) || (!id && body.type === 'facture'))) || t === 'relances'
+    || (doc && get('SELECT type FROM documents WHERE id=? AND compte_id=?', doc, cid)?.type === 'facture')) patron('Les factures');
+}
 // Équipe Kadra (toutes entreprises) : adresses dans KADRA_ADMIN, séparées par des virgules.
 const KADRA_ADMINS = (process.env.KADRA_ADMIN || '').toLowerCase().split(',').map(s => s.trim()).filter(Boolean);
 const isKadra = user => KADRA_ADMINS.includes(String(user.email).toLowerCase());
@@ -1276,15 +1352,13 @@ on('POST', '/api/auth/signup', (ctx) => {
     run('UPDATE templates SET compte_id=? WHERE compte_id IS NULL AND builtin=0', cid);
   }
   const uid = Number(run('INSERT INTO users (compte_id, email, nom, hash, role) VALUES (?,?,?,?,?)', cid, email.trim(), (nom || '').trim(), hashPw(password), 'admin').lastInsertRowid);
-  openSession(ctx, uid);
-  return { ok: true };
+  return { ok: true, token: openSession(ctx, uid) };
 }, PUB);
 on('POST', '/api/auth/login', (ctx) => {
   limiter(ctx.req);
   const u = get('SELECT * FROM users WHERE email=?', String(ctx.body.email || '').trim());
   if (!u || !checkPw(ctx.body.password, u.hash)) { echec(ctx.req); throw httpErr(401, 'E-mail ou mot de passe incorrect.'); }
-  openSession(ctx, u.id);
-  return { ok: true };
+  return { ok: true, token: openSession(ctx, u.id) };
 }, PUB);
 on('POST', '/api/auth/logout', (ctx) => {
   const token = sidOf(ctx.req);
@@ -1316,8 +1390,8 @@ on('POST', '/api/auth/reset', (ctx) => {
   openSession(ctx, r.user_id);
   return { ok: true };
 }, PUB);
-on('GET', '/api/me', ({ user, cid }) => ({ user: { id: user.id, email: user.email, nom: user.nom, role: user.role, langue: user.langue, langue2: user.langue2 }, compte: cid, presentation: !!user.bac, entreprise: settings(cid).nom, stripe: !!settings(cid).stripe_secret, kadra: isKadra(user),
-  voix: process.env.AZURE_SPEECH_KEY ? VOIX : null }));
+on('GET', '/api/me', ({ user, cid }) => ({ user: { id: user.id, email: user.email, nom: user.nom, role: user.role, langue: user.langue, langue2: user.langue2 }, compte: cid, presentation: !!user.bac, entreprise: settings(cid).nom, stripe: !!settings(cid).stripe_secret, kadra: isKadra(user), formule: formule(cid),
+  voix: process.env.AZURE_SPEECH_KEY ? VOIX : null, abo: (({ plan, statut, essai_fin }) => ({ nom: PLANS.find(p => p.id === plan)?.nom, statut, essai_fin }))(abo(cid)) }));
 // Présentation : l'artisan découvre chaque page sur l'entreprise d'exemple (copie de la démo, dates avancées à aujourd'hui),
 // puis retrouve son propre compte, intact. Rien de ce qu'il fait pendant la présentation n'y reste.
 const finPresentation = user => {
@@ -1369,7 +1443,7 @@ Réponds avec t = la liste des traductions, dans le même ordre, exactement auta
   const lire = () => fs.existsSync(fichier) ? JSON.parse(fs.readFileSync(fichier, 'utf8')) : {};
   const marqueurs = s => (s.match(/\{\d+\}/g) || []).sort().join();
   const un = async lot => {
-    const { t } = await askClaude(system, JSON.stringify(lot), S({ t: { type: 'array', items: str } }));
+    const { t } = await askClaude(system, JSON.stringify(lot), S({ t: { type: 'array', items: str } }), null, null, { rapide: true });
     if (t.length !== lot.length) throw new Error(`traduction ${code} : ${t.length} au lieu de ${lot.length}`);
     const dict = lire(); // ponytail: relu/écrit à chaque paquet (un seul processus) ; un verrou si plusieurs serveurs partagent i18n/
     lot.forEach((s, i) => { dict[s] = marqueurs(t[i]) === marqueurs(s) ? t[i] : s; });
@@ -1399,16 +1473,40 @@ on('PUT', '/api/me/langue', ({ user, body }) => {
   const l = String(body.langue || user.langue || 'fr-FR').slice(0, 10), l2 = body.langue2 === undefined ? user.langue2 : String(body.langue2 || '').slice(0, 10) || null;
   run('UPDATE users SET langue=?, langue2=? WHERE id=?', l, l2 === l ? null : l2, user.id); return { ok: true };
 });
+// Page « Plus » de l'appli composée par l'artisan (comme les widgets de l'iPhone) : cases connues, tailles s|m|l, sans doublon.
+const CASES = ['rdv', 'chantier', 'ca', 'clients', 'mails', 'depenses', 'devis', 'impayes', 'agenda', 'notes'];
+on('GET', '/api/me/accueil', ({ user }) => ({ accueil: JSON.parse(get('SELECT accueil FROM users WHERE id=?', user.id)?.accueil || 'null') }));
+on('PUT', '/api/me/accueil', ({ user, body }) => {
+  const l = body.accueil;
+  if (!Array.isArray(l) || l.length > CASES.length || l.some((w, i) => !w || !CASES.includes(w.k) || !['s', 'm', 'l'].includes(w.t) || l.findIndex(x => x?.k === w.k) !== i))
+    throw httpErr(400, 'Composition invalide.');
+  run('UPDATE users SET accueil=? WHERE id=?', JSON.stringify(l.map(w => ({ k: w.k, t: w.t }))), user.id); return { ok: true };
+});
 on('PUT', '/api/me/password', ({ user, body }) => {
   if (!checkPw(body.ancien, get('SELECT hash FROM users WHERE id=?', user.id).hash)) throw httpErr(400, 'Mot de passe actuel incorrect.');
   run('UPDATE users SET hash=? WHERE id=?', hashPw(validPw(body.nouveau)), user.id);
   return { ok: true };
 });
+// Nombre d'utilisateurs de la formule : les accès en lecture seule (comptable, secrétariat) sont offerts, ils ne comptent pas.
+function placeLibre(cid) {
+  const { formule: f, users_max } = quota(cid);
+  if (get("SELECT COUNT(*) n FROM users WHERE compte_id=? AND role<>'lecture'", cid).n >= users_max)
+    throw bloque(`Votre formule ${PLANS.find(p => p.id === f)?.nom || ''} permet ${users_max} utilisateur${users_max > 1 ? 's' : ''} (les accès en lecture seule sont offerts en plus). ${f === 'equipe' ? 'Écrivez-nous pour en ajouter.' : `Passez à ${f === 'essentiel' ? 'Pro (2 utilisateurs) ou Équipe' : 'Équipe (5 utilisateurs)'} pour en ajouter.`}`);
+}
 on('GET', '/api/equipe', ({ cid }) => all('SELECT id, email, nom, role, created_at FROM users WHERE compte_id=? ORDER BY id', cid));
 on('POST', '/api/equipe', ({ cid, user, body }) => {
   admin(user); validEmail(body.email); validPw(body.password);
+  if (body.role !== 'lecture') placeLibre(cid);
   if (get('SELECT id FROM users WHERE email=?', body.email.trim())) throw httpErr(409, 'Cette adresse a déjà un compte.');
-  run('INSERT INTO users (compte_id, email, nom, hash, role) VALUES (?,?,?,?,?)', cid, body.email.trim(), (body.nom || '').trim(), hashPw(body.password), body.role === 'admin' ? 'admin' : 'membre');
+  run('INSERT INTO users (compte_id, email, nom, hash, role) VALUES (?,?,?,?,?)', cid, body.email.trim(), (body.nom || '').trim(), hashPw(body.password), ROLES[body.role] ? body.role : 'membre');
+  return { ok: true };
+});
+on('PUT', '/api/equipe/:id', ({ cid, user, p, body }) => {
+  admin(user);
+  if (!ROLES[body.role]) throw httpErr(400, 'Rôle inconnu.');
+  if (+p.id === user.id) throw httpErr(400, 'Vous ne pouvez pas changer votre propre rôle.'); // il resterait une entreprise sans patron
+  if (body.role !== 'lecture' && get('SELECT role FROM users WHERE id=? AND compte_id=?', p.id, cid)?.role === 'lecture') placeLibre(cid);
+  run('UPDATE users SET role=? WHERE id=? AND compte_id=?', body.role, p.id, cid);
   return { ok: true };
 });
 on('DELETE', '/api/equipe/:id', ({ cid, user, p }) => {
@@ -1425,8 +1523,36 @@ on('PUT', '/api/settings', ({ cid, body }) => {
   return masked(settings(cid));
 });
 on('GET', '/api/dashboard', ({ cid }) => dashboard(cid));
-on('GET', '/api/analyse', ({ cid }) => analyse(cid));
-on('POST', '/api/ai/analyse', ({ cid }) => aiAnalyse(cid));
+// Adresse → { lat, lon } par l'API Adresse de l'État (Géoplateforme : gratuite, sans clé, France seulement). Pas de réseau = null, réessayé la fois suivante.
+async function geocode(adresse) {
+  const k = String(adresse || '').replace(/\s+/g, ' ').trim().toLowerCase().slice(0, 200);
+  if (k.length < 5) return null;
+  const g = get('SELECT lat, lon FROM geo WHERE adresse=?', k);
+  if (g) return g.lat == null ? null : g;
+  try {
+    const r = await fetch('https://data.geopf.fr/geocodage/search?limit=1&q=' + encodeURIComponent(k), { signal: AbortSignal.timeout(5000) });
+    if (!r.ok) return null;
+    const f = (await r.json()).features?.[0], ok = f && f.properties.score > 0.4;
+    const p = ok ? { lat: f.geometry.coordinates[1], lon: f.geometry.coordinates[0] } : null;
+    run('INSERT OR REPLACE INTO geo (adresse, lat, lon) VALUES (?,?,?)', k, p?.lat ?? null, p?.lon ?? null);
+    return p;
+  } catch { return null; }
+}
+// Carte des visites : rendez-vous des `jours` prochains jours (lieu, sinon adresse du client) dans l'ordre des heures, puis chantiers en cours.
+async function carte(cid, jours) {
+  const t = today(), n = Math.min(Math.max(+jours || 1, 1), 31);
+  const pts = [
+    ...all(`SELECT * FROM (${scoped('rdv', cid)}) WHERE statut='confirme' AND debut >= ? AND debut < ? ORDER BY debut`, t, addDays(t, n))
+      .map(r => ({ k: 'rdv', id: r.id, t: r.titre, quand: r.debut, qui: r.client_nom, tel: r.client_tel, adresse: r.lieu || r.client_adresse })),
+    ...all(`SELECT * FROM (${scoped('chantiers', cid)}) WHERE statut='en_cours'`)
+      .map(c => ({ k: 'chantier', id: c.id, t: c.nom, qui: c.client_nom, tel: c.client_tel, adresse: c.adresse || c.client_adresse, avancement: c.avancement })),
+  ].filter(p => p.adresse?.trim());
+  for (const p of pts) Object.assign(p, await geocode(p.adresse));
+  return pts;
+}
+on('GET', '/api/carte', ({ cid, q }) => carte(cid, q.jours));
+on('GET', '/api/analyse', ({ cid }) => { exigePro(cid, 'L’analyse de votre activité'); return analyse(cid); });
+on('POST', '/api/ai/analyse', ({ cid }) => { exigePro(cid, 'L’analyse de votre activité'); return aiAnalyse(cid); });
 
 // ---------- Dépenses : justificatif, lecture du ticket par Claude ----------
 on('GET', '/api/depenses/:id/justificatif', ({ cid, p }) => {
@@ -1445,7 +1571,7 @@ N'invente rien : un montant illisible vaut 0.`;
 on('POST', '/api/ai/ticket', async ({ body }) => {
   const m = JUSTIF.exec(body.justificatif || '');
   if (!m) throw httpErr(400, 'Photo ou PDF illisible.');
-  const r = await askClaude(TICKET_SYSTEM, `Aujourd'hui : ${today()}.`, TICKET_SCHEMA, { type: m[1], data: m[2], nom: 'ticket' });
+  const r = await askClaude(TICKET_SYSTEM, `Aujourd'hui : ${today()}.`, TICKET_SCHEMA, { type: m[1], data: m[2], nom: 'ticket' }, null, { rapide: true });
   return { ...r, date: /^\d{4}-\d{2}-\d{2}$/.test(r.date) ? r.date : '', ttc: r2(r.ttc), tva: r2(r.tva) };
 });
 
@@ -1759,11 +1885,11 @@ function validerImports(cid, { choix = {}, refuses = [] }) {
   return out;
 }
 on('GET', '/api/imports', ({ cid }) => etatImports(cid));
-on('POST', '/api/imports', ({ cid, body }) => { // lecture 2 s après : les fichiers déposés ensemble partent en lots complets
+on('POST', '/api/imports', ({ cid, body }) => { exigePro(cid, 'L’import de vos anciens documents'); // lecture 2 s après : les fichiers déposés ensemble partent en lots complets
   const n = ajouterImport(cid, body); setTimeout(() => lireImports(cid).catch(console.error), 2000); return { ajoute: n };
 });
-on('POST', '/api/imports/lire', ({ cid }) => { lireImports(cid).catch(console.error); return { ok: true }; });
-on('POST', '/api/imports/boite', ({ cid }) => {
+on('POST', '/api/imports/lire', ({ cid }) => { exigePro(cid, 'L’import de vos anciens documents'); lireImports(cid).catch(console.error); return { ok: true }; });
+on('POST', '/api/imports/boite', ({ cid }) => { exigePro(cid, 'L’import de vos anciens documents');
   const s = settings(cid);
   if (!s.imap_host || !s.imap_user || !s.imap_pass) throw httpErr(400, 'Branchez d’abord votre boîte mail (Paramètres, Automatismes).');
   if (!scans.has(cid)) {
@@ -1772,7 +1898,7 @@ on('POST', '/api/imports/boite', ({ cid }) => {
   }
   return { ok: true };
 });
-on('POST', '/api/imports/valider', ({ cid, body }) => validerImports(cid, body));
+on('POST', '/api/imports/valider', ({ cid, body }) => { exigePro(cid, 'L’import de vos anciens documents'); return validerImports(cid, body); });
 on('PUT', '/api/imports/:id', ({ cid, p, body }) => { // relire (attente) ou ne pas importer (ignore)
   if (!['attente', 'ignore'].includes(body.etat)) throw httpErr(400, 'État inconnu.');
   if (!run("UPDATE imports SET etat=? WHERE id=? AND compte_id=? AND etat IN ('lu','erreur','ignore')", body.etat, p.id, cid).changes) throw httpErr(404, 'Introuvable');
@@ -1838,10 +1964,18 @@ on('POST', '/api/clients/:id/email', async ({ cid, p, body }) => {
   const c = own('clients', p.id, cid);
   if (!body.sujet?.trim() || !body.corps?.trim()) throw httpErr(400, 'Objet et message obligatoires.');
   const orig = body.reponse_a && get('SELECT message_id FROM emails WHERE id=? AND compte_id=?', body.reponse_a, cid);
-  return { statut: await sendMail(cid, { to: c.email, sujet: body.sujet, corps: body.corps, client_id: c.id, reponseA: orig?.message_id?.startsWith('<') ? orig.message_id : null }) };
+  return { statut: await sendMail(cid, { to: c.email, sujet: body.sujet, corps: body.corps, client_id: c.id, reponseA: orig?.message_id?.startsWith('<') ? orig.message_id : null, fichiers: fichiersMail(body.fichiers) }) };
 });
-on('POST', '/api/clients/:id/brouillon', ({ cid, p, body, user }) => aiMail(body, own('clients', p.id, cid), user, cid));
-on('GET', '/api/compteurs', ({ cid, user }) => ({ ...compteurs(cid), modeles: isKadra(user) ? get("SELECT COUNT(*) n FROM demandes_modele WHERE statut!='faite'").n : 0 }));
+// E-mail à n'importe qui (appli : « Nouveau message ») ; rangé chez le client si l'adresse est la sienne.
+on('POST', '/api/mails/envoyer', async ({ cid, body }) => {
+  const to = String(body.to || '').trim();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(to)) throw httpErr(400, 'Adresse e-mail invalide.');
+  if (!body.sujet?.trim() || !body.corps?.trim()) throw httpErr(400, 'Objet et message obligatoires.');
+  const c = body.client_id ? own('clients', body.client_id, cid) : get("SELECT id FROM clients WHERE compte_id=? AND email<>'' AND email=? COLLATE NOCASE", cid, to);
+  return { statut: await sendMail(cid, { to, sujet: body.sujet, corps: body.corps, client_id: c?.id || null, fichiers: fichiersMail(body.fichiers) }) };
+});
+on('POST', '/api/clients/:id/brouillon', ({ cid, p, body, user }) => exigePro(cid, 'L’e-mail écrit par Kadra') ?? aiMail(body, own('clients', p.id, cid), user, cid));
+on('GET', '/api/compteurs', ({ cid, user }) => ({ ...compteurs(cid), modeles: isKadra(user) ? get("SELECT COUNT(*) n FROM demandes_modele WHERE statut!='faite'").n + get('SELECT COUNT(*) n FROM aides WHERE fait=0').n : 0 }));
 on('GET', '/api/mails', ({ cid }) => all(`${MAILS} ORDER BY x.created_at DESC, x.id DESC LIMIT 2000`, cid));
 on('POST', '/api/mails/lus', ({ cid, body }) => { // ids : une conversation ouverte ; sans ids : tout
   if (Array.isArray(body?.ids)) for (const id of body.ids) run('UPDATE emails SET lu=1 WHERE compte_id=? AND id=?', cid, Number(id));
@@ -1877,35 +2011,50 @@ on('GET', '/api/photos/:id/image', ({ cid, p }) => {
   if (!m) throw httpErr(404, 'Photo introuvable');
   return { file: Buffer.from(m[2], 'base64'), type: m[1], name: 'photo.' + m[1].slice(6) };
 });
-on('POST', '/api/boite/relever',async ({ cid }) => ({ nouveaux: await releverBoite(cid) }));
+on('POST', '/api/boite/relever',async ({ cid }) => exigePro(cid, 'La boîte mail branchée') ?? ({ nouveaux: await releverBoite(cid) }));
 // 1re connexion (ou Paramètres) : adresse + mot de passe d'application, connexion essayée avant d'enregistrer
-on('POST', '/api/boite/brancher', async ({ cid, body }) => {
+on('POST', '/api/boite/brancher', async ({ cid, body }) => { exigePro(cid, 'La boîte mail branchée');
   const user = String(body.email || '').trim(), dom = user.split('@')[1]?.toLowerCase();
   const host = String(body.host || '').trim().toLowerCase() || FOURNISSEURS[dom];
-  const pass = FOURNISSEURS[dom] === 'imap.gmail.com' ? String(body.pass || '').replace(/\s/g, '') : String(body.pass || ''); // Google l'affiche en 4 blocs
+  const gmail = FOURNISSEURS[dom] === 'imap.gmail.com', code = ['imap.gmail.com', 'imap.mail.yahoo.com', 'imap.mail.me.com'].includes(FOURNISSEURS[dom]);
+  const pass = gmail ? String(body.pass || '').replace(/\s/g, '') : String(body.pass || ''); // Google l'affiche en 4 blocs
   if (!/^[^@\s]+@[^@\s]+\.[a-z]{2,}$/i.test(user) || !pass) throw httpErr(400, 'Indiquez votre adresse e-mail et le mot de passe d’application.');
+  if (/^(outlook|hotmail|live|msn)\./.test(dom || '')) throw httpErr(400, 'Kadra ne peut pas encore se brancher sur une boîte Outlook / Hotmail (Microsoft le refuse). Cliquez sur « Je n’y arrive pas » : on trouve une solution avec vous.');
+  if (gmail && !/^[a-z]{16}$/i.test(pass)) throw httpErr(400, 'Le code de Google fait 16 lettres (ex. « abcd efgh ijkl mnop »). Vous avez sans doute tapé votre mot de passe Gmail : refaites l’étape 2 pour obtenir le code.');
   if (!host) throw httpErr(400, 'Kadra ne connaît pas le serveur de cette adresse : indiquez-le dans « Autre fournisseur ».');
   if (!/^[a-z0-9.-]+\.[a-z]{2,}$/.test(host)) throw httpErr(400, 'Serveur IMAP invalide.');
   const s = { imap_host: host, imap_port: 993, imap_user: user, imap_pass: pass };
   const imap = new ImapFlow({ ...imapOpts(s), connectionTimeout: 15e3, greetingTimeout: 15e3 });
   try { await imap.connect(); await imap.logout(); } catch (e) {
-    throw httpErr(400, e.authenticationFailed || /auth|login|credential|password/i.test(e.responseText || e.message)
-      ? 'Adresse ou mot de passe refusé par votre boîte mail. Utilisez un mot de passe d’application, pas votre mot de passe habituel.'
-      : 'Impossible de joindre ' + host + ' : vérifiez le serveur.');
+    throw httpErr(400, !(e.authenticationFailed || /auth|login|credential|password/i.test(e.responseText || e.message)) ? 'Impossible de joindre ' + host + ' : vérifiez le serveur.'
+      : gmail ? 'Google a refusé ce code. Il a peut-être été supprimé ou mal copié : créez-en un nouveau (étape 2) et collez-le.'
+      : code ? 'Code refusé. Vérifiez que c’est bien le code donné pour « Kadra », pas votre mot de passe habituel.'
+      : 'Adresse ou mot de passe refusé. Vérifiez-le en vous connectant sur le site de votre messagerie, puis autorisez l’accès IMAP dans ses réglages.');
   }
   saveSettings(cid, { ...s, imap_etat: {}, imap_erreur: '' });
   releverBoite(cid).catch(e => console.error('Boîte mail :', e.message));
   return masked(settings(cid));
 });
+on('POST', '/api/boite/aide', ({ cid, user, body }) => {
+  const tel = String(body.tel || '').trim().slice(0, 40), [boite, message, erreur] = [body.boite, body.message, body.erreur].map(x => String(x || '').trim().slice(0, 500));
+  if (!/\d{6}/.test(tel.replace(/\D/g, ''))) throw httpErr(400, 'Indiquez un numéro de téléphone pour qu’on vous rappelle.');
+  run('INSERT INTO aides (compte_id, user_email, boite, tel, message, erreur) VALUES (?,?,?,?,?,?)', cid, user.email, boite, tel, message, erreur);
+  const ent = settings(cid).nom;
+  for (const a of KADRA_ADMINS) mailKadra(a, `Kadra : ${ent} n’arrive pas à brancher sa boîte mail`, `${ent} (${user.email}) demande de l’aide.\nTéléphone : ${tel}\nBoîte : ${boite || '?'}${erreur ? `\nErreur vue : ${erreur}` : ''}${message ? `\n\nSon message :\n${message}` : ''}\n\nÀ traiter : ${PUBLIC_URL}/#/kadra`);
+  return { ok: true };
+});
+on('GET', '/api/kadra/aides', ({ user }) => { kadra(user); return all('SELECT * FROM aides ORDER BY fait, id DESC LIMIT 100').map(a => ({ ...a, entreprise: settings(a.compte_id).nom })); });
+on('POST', '/api/kadra/aides/:id/fait', ({ user, p }) => { kadra(user); run('UPDATE aides SET fait=1 WHERE id=?', p.id); return { ok: true }; });
 on('GET', '/api/resume', ({ cid }) => resumeTexte(cid) || { n: 0 });
 on('POST', '/api/relances', ({ cid }) => relances(cid));
-// live : réponse en NDJSON, {html} à chaque étape de la rédaction puis {id} (ou {error}).
+// live : réponse en NDJSON, {html} à chaque étape de la rédaction (ou {p} = devis partiel avec brut) puis {id} (ou {error}).
 on('POST', '/api/ai/devis', async ({ cid, body, user, res }) => {
   const params = { ...body, lang: user.langue || settings(cid).langue };
+  if (body.doc_id) exigePro(cid, 'Modifier un devis à la voix'); else peutDicter(cid); // modifier n'est pas compté : sinon devis vide + modif = dictée gratuite // avant l'en-tête du flux : l'appli reçoit un vrai 402 (aperçus compris)
   if (!body.live) return aiDevis(params, cid);
   res.writeHead(200, { 'Content-Type': 'application/x-ndjson; charset=utf-8', 'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'no-cache' });
   const ligne = o => res.write(JSON.stringify(o) + '\n');
-  try { const r = await aiDevis(params, cid, html => ligne({ html })); ligne(body.apercu ? { html: r.html } : { id: r.id }); }
+  try { const r = await aiDevis(params, cid, x => ligne(body.brut ? { p: x } : { html: x })); ligne(body.apercu ? { html: r.html } : { id: r.id }); }
   catch (e) { if (!e.status || e.status >= 500) console.error(e); ligne({ error: e.status ? e.message : 'L’IA n’a pas pu rédiger le devis : réessayez.' }); }
   res.end();
 });
@@ -1922,7 +2071,7 @@ Règles :
 - Prix HT : pars des prix du devis et ajuste de façon réaliste pour le marché français (en général Essentiel 15 à 25 % moins cher au total, Premium 25 à 50 % plus cher). Si la prestation est au catalogue ou dans les devis passés de l'artisan, reprends son prix.
 - Désignation et description : dis concrètement ce qui change (matériau, format, finition), sans nom de marque. Écris comme l'artisan (habitudes ci-dessous). TVA : celle de la ligne d'origine.
 - questions : 2 au plus, courtes (250 caractères au plus chacune). La 1re liste les principaux prix que tu as estimés toi-même, pour que l'artisan les vérifie (ex. « Prix estimés par Kadra, à vérifier : grès 120x60 55 €/m² (Premium), WC suspendu 1 100 € (Premium) »). La 2e, seulement si un point bloque vraiment.`;
-on('POST', '/api/ai/gammes', async ({ cid, body }) => {
+on('POST', '/api/ai/gammes', async ({ cid, body }) => { exigePro(cid, 'Le devis en 3 gammes');
   const d = own('documents', body.doc_id, cid), s = settings(cid);
   if (d.type !== 'devis' || d.signature) throw httpErr(400, 'Seul un devis pas encore signé peut avoir des gammes.');
   const lignes = d.data.lignes || [];
@@ -1933,7 +2082,7 @@ on('POST', '/api/ai/gammes', async ({ cid, body }) => {
     `Prix de ses devis passés :\n${JSON.stringify(prixPasses(cid, catalog, d.id))}`,
     habitudes(s, 'devis'),
     `Devis (gamme Confort) :\n${JSON.stringify({ objet: d.data.objet, lignes })}`,
-  ].filter(Boolean).join('\n\n'), GAMMES_SCHEMA);
+  ].filter(Boolean).join('\n\n'), GAMMES_SCHEMA, null, null, { rapide: true });
   const gammes = [{ nom: 'Essentiel', lignes: out.essentiel }, { nom: 'Confort', lignes }, { nom: 'Premium', lignes: out.premium }];
   const avant = (d.data.questions || []).filter(q => !(d.data.gammes_q || []).includes(q)); // questions d'une proposition précédente : remplacées
   return update('documents', d.id, { data: { ...d.data, gammes, gamme: 1, gammes_q: out.questions, questions: [...avant, ...out.questions] } }, cid);
@@ -1958,7 +2107,7 @@ on('PUT', '/api/style', ({ cid, body }) => {
   const n = settings(cid);
   return { regles: n.regles || [], style: n.style || null };
 });
-on('POST', '/api/ai/style', ({ cid }) => apprendreStyle(cid, true));
+on('POST', '/api/ai/style', ({ cid }) => exigePro(cid, 'Kadra qui écrit comme vous') ?? apprendreStyle(cid, true));
 // Prix trouvés dans les devis passés et pas encore au catalogue (page Catalogue : « Ajouter »)
 on('GET', '/api/catalog/suggestions', ({ cid }) => prixPasses(cid, all('SELECT designation FROM catalog WHERE compte_id=?', cid)));
 
@@ -2006,11 +2155,13 @@ on('GET', '/api/kadra/templates/:id/apercu', ({ user, p }) => {
   const t = get('SELECT compte_id FROM templates WHERE id=? AND builtin=0', p.id) || (() => { throw httpErr(404, 'Modèle introuvable'); })();
   return html({ ...SAMPLE, compte_id: t.compte_id, template_id: +p.id });
 });
-on('POST', '/api/ai/commande', ({ cid, body, user }) => aiCommande(body, user, cid));
+on('POST', '/api/ai/commande', ({ cid, body, user }) => exigePro(cid, '« Parler à Kadra »') ?? aiCommande(body, user, cid));
 // Valeurs d'exemple des balises, pour l'éditeur visuel (paramètres masqués : jamais de secret envoyé au navigateur).
 on('GET', '/api/templates/exemple', ({ cid, q }) => docContext(SAMPLE, masked(settings(cid)), { tpl: q.id ? one('templates', q.id, cid)?.html : '' }));
 on('GET', '/templates/:id/apercu', ({ cid, p }) => { own('templates', p.id, cid); return html({ ...SAMPLE, compte_id: cid, template_id: +p.id }); });
 
+// Appli mobile : feuille vierge du devis (mise en page de l'entreprise), remplie pendant la dictée.
+on('GET', '/api/documents/vierge/html', ({ cid }) => html({ type: 'devis', compte_id: cid, template_id: settings(cid).template_id, date: today(), data: { client: {}, lignes: [] } }));
 on('GET', '/api/documents/:id/html', ({ cid, p, q }) => html(own('documents', p.id, cid), q.print ? '<script>onload=()=>print()</script>' : ''));
 // Word / Excel modifiables, avec la mise en page du document (même rendu que le PDF).
 for (const [ext, f, type] of [['docx', docWord, DOCX], ['xlsx', docExcel, XLSX]]) on('GET', `/api/documents/:id/${ext}`, async ({ cid, p }) => {
@@ -2037,7 +2188,8 @@ on('POST', '/api/documents/:id/send', async ({ cid, p, body }) => {
   const statut = await sendMail(cid, { to: body.to, sujet: fillMail(body.sujet, v), corps: fillMail(body.corps, v), document_id: d.id, joindre: d });
   return { statut, doc: d };
 });
-on('POST', '/api/documents/:id/relancer', async ({ cid, p }) => ({ statut: await relancer(own('documents', p.id, cid)) }));
+on('GET', '/api/documents/:id/relance', ({ cid, p }) => relanceMail(own('documents', p.id, cid)));
+on('POST', '/api/documents/:id/relancer', async ({ cid, p, body }) => ({ statut: await relancer(own('documents', p.id, cid), body || {}) }));
 on('POST', '/api/documents/:id/facture', ({ cid, p, body }) => {
   const d = own('documents', p.id, cid);
   if (d.type !== 'devis') throw httpErr(400, 'Une facture se crée depuis un devis.');
@@ -2090,21 +2242,20 @@ on('DELETE', '/api/documents/:id', ({ cid, p }) => {
 });
 
 // ---------- Abonnement à Kadra (payé à Hivan, sur SON compte Stripe : KADRA_STRIPE_SECRET dans .env) ----------
-// ponytail: les formules ne bloquent encore rien (pas de quota ni de coupure en fin d'essai) : à décider une fois les prix arrêtés.
 const ESSAI_JOURS = 14;
 // prix = payé au mois (sans engagement) ; annuel = prix par mois payé à l'année (−20 %), facturé annuel × 12 en une fois.
 // base + points = ce que la formule AJOUTE à la précédente (c'est ce qui rend la différence lisible).
 const PLANS = [
   { id: 'essentiel', nom: 'Essentiel', prix: 19, annuel: 15, pour: 'L’artisan seul : des devis propres et être payé à temps',
-    points: ['1 utilisateur', '15 devis dictés à la voix par mois', 'Devis, factures et avoirs sans limite', 'Signature et paiement en ligne par vos clients', 'Relances automatiques des devis et des factures', 'Chantiers, agenda, notes et dépenses', 'Facture électronique et export pour le comptable'] },
+    points: ['1 utilisateur, plus des accès en lecture seule offerts', '5 devis dictés à la voix par mois', 'Devis, factures et avoirs sans limite', 'Signature et paiement en ligne par vos clients', 'Relances automatiques des devis et des factures', 'Chantiers, agenda, notes et dépenses', 'Facture électronique et export pour le comptable'] },
   { id: 'pro', nom: 'Pro', prix: 49, annuel: 39, conseille: true, pour: 'Kadra devient votre secrétaire', base: 'Tout Essentiel, plus :',
-    points: ['2 utilisateurs', 'Devis dictés sans limite', 'Votre boîte mail branchée : réponses rangées, rendez-vous trouvés', 'Parler à Kadra : il fait ce que vous lui dites', 'Devis et e-mails écrits comme vous', 'Devis en 3 gammes', 'Analyse et conseils', 'Import de vos anciens devis et factures'] },
+    points: ['2 utilisateurs : patron et employé', 'Devis dictés sans limite', 'Votre boîte mail branchée : réponses rangées, rendez-vous trouvés', 'Parler à Kadra : il fait ce que vous lui dites', 'Devis et e-mails écrits comme vous', 'Devis en 3 gammes', 'Analyse et conseils', 'Import de vos anciens devis et factures'] },
   { id: 'equipe', nom: 'Équipe', prix: 99, annuel: 79, pour: 'L’entreprise avec un bureau ou des chefs d’équipe', base: 'Tout Pro, plus :',
-    points: ['Jusqu’à 5 utilisateurs', 'Rôles : administrateur et membre', 'Votre modèle de devis reproduit par nos soins, offert', 'Aide au démarrage par téléphone', 'Réponse prioritaire'] },
+    points: ['Jusqu’à 5 utilisateurs', 'Votre modèle de devis reproduit par nos soins, offert', 'Aide au démarrage par téléphone', 'Réponse prioritaire'] },
 ];
 // Tableau « comparer les formules » : [ligne, Essentiel, Pro, Équipe] ; 1 = inclus, 0 = non, texte = la valeur
 const COMPARER = [
-  ['Utilisateurs', '1', '2', '5'], ['Devis dictés à la voix', '15 par mois', 'Sans limite', 'Sans limite'],
+  ['Utilisateurs', '1', '2', '5'], ['Accès en lecture seule (comptable, secrétariat)', 'Offerts', 'Offerts', 'Offerts'], ['Devis dictés à la voix', '5 par mois', 'Sans limite', 'Sans limite'],
   ['Devis, factures, avoirs', 'Sans limite', 'Sans limite', 'Sans limite'], ['Signature et paiement en ligne', 1, 1, 1],
   ['Relances automatiques', 1, 1, 1], ['Chantiers, agenda, notes, dépenses', 1, 1, 1], ['Facture électronique, export comptable', 1, 1, 1],
   ['Boîte mail branchée, rendez-vous trouvés', 0, 1, 1], ['Parler à Kadra', 0, 1, 1], ['Devis et e-mails écrits comme vous', 0, 1, 1],
@@ -2114,9 +2265,34 @@ const COMPARER = [
 if (!cols('comptes').includes('abonnement')) db.exec("ALTER TABLE comptes ADD COLUMN abonnement TEXT DEFAULT '{}'");
 const abo = cid => { const c = get('SELECT created_at, abonnement FROM comptes WHERE id=?', cid); return { ...JSON.parse(c.abonnement || '{}'), essai_fin: new Date(Date.parse(c.created_at + 'Z') + ESSAI_JOURS * 864e5).toISOString().slice(0, 10) }; };
 const majAbo = (cid, v) => run('UPDATE comptes SET abonnement=? WHERE id=?', JSON.stringify(v), cid);
+// Ce que chaque formule permet. Pro « sans limite » = 150 devis dictés par mois (usage raisonnable des CGV : l'IA coûte à chaque devis).
+const LIMITES = { essentiel: { dictes: 5, users: 1 }, pro: { dictes: 150, users: 2 }, equipe: { dictes: 300, users: 5 } };
+// Formule en vigueur : abonnement payé (impayé : gardée le temps que Stripe réessaie, comme dit dans les CGV) ; sinon Pro complet pendant l'essai ;
+// sinon null = lecture seule (essai fini, abonnement résilié ou arrêté par Stripe après ses relances).
+// Entreprise d'exemple et comptes de l'équipe Kadra : tout, sans limite de fait.
+function formule(cid) {
+  if (get('SELECT bac FROM comptes WHERE id=?', cid)?.bac || all('SELECT email FROM users WHERE compte_id=?', cid).some(u => KADRA_ADMINS.includes(u.email.toLowerCase()))) return 'equipe';
+  const a = abo(cid);
+  if ((a.statut === 'actif' || a.statut === 'impaye') && LIMITES[a.plan]) return a.plan;
+  return a.statut !== 'resilie' && a.essai_fin >= today() ? 'pro' : null;
+}
+const aPro = cid => ['pro', 'equipe'].includes(formule(cid));
+const bloque = message => httpErr(402, message); // 402 : l'appli propose « Voir les formules »
+const exigePro = (cid, quoi) => { if (!aPro(cid)) throw bloque(`${quoi} fait partie de la formule Pro. Passez à Pro pour l’utiliser.`); };
+// Devis dictés du mois : compteur à part (supprimer un devis ne rend pas un devis dicté)
+if (!cols('comptes').includes('dictes')) db.exec("ALTER TABLE comptes ADD COLUMN dictes TEXT DEFAULT '{}'");
+const dictesDuMois = cid => { const d = JSON.parse(get('SELECT dictes FROM comptes WHERE id=?', cid)?.dictes || '{}'); return d.m === today().slice(0, 7) ? d.n : 0; };
+const compterDicte = cid => run('UPDATE comptes SET dictes=? WHERE id=?', JSON.stringify({ m: today().slice(0, 7), n: dictesDuMois(cid) + 1 }), cid);
+function peutDicter(cid) {
+  const f = formule(cid), max = LIMITES[f]?.dictes ?? 0;
+  if (dictesDuMois(cid) < max) return;
+  throw bloque(f === 'essentiel' ? `Vous avez dicté vos ${max} devis du mois (formule Essentiel). Passez à Pro pour dicter sans limite, ou faites ce devis à la main (Devis > Nouveau devis).`
+    : `Vous avez dicté ${max} devis ce mois-ci : c’est la limite d’usage raisonnable de votre formule. Écrivez-nous si vous avez besoin de plus.`);
+}
+const quota = cid => { const f = formule(cid); return { formule: f, dictes: dictesDuMois(cid), dictes_max: LIMITES[f]?.dictes ?? 0, users_max: LIMITES[f]?.users ?? 0 }; };
 const KSTRIPE = () => process.env.KADRA_STRIPE_SECRET || '';
 on('GET', '/api/plans', () => ({ plans: PLANS, comparer: COMPARER, essai_jours: ESSAI_JOURS }), PUB);
-on('GET', '/api/abonnement', ({ cid }) => { const { client, sub, ...a } = abo(cid); return { ...a, paiement: !!KSTRIPE(), gerer: !!client }; });
+on('GET', '/api/abonnement', ({ cid }) => { const { client, sub, ...a } = abo(cid); return { ...a, ...quota(cid), paiement: !!KSTRIPE(), gerer: !!client }; });
 on('POST', '/api/abonnement', async ({ cid, user, body }) => {
   admin(user);
   if (user.bac) throw httpErr(400, 'Terminez d’abord la présentation : vous regardez l’entreprise d’exemple.');
@@ -2175,7 +2351,10 @@ on('POST', '/stripe/kadra', ({ req, raw }) => {
 const table = t => { if (!COLS[t]) throw httpErr(404, 'Inconnu'); return t; };
 on('GET', '/api/:t', ({ cid, p, q }) => {
   const t = table(p.t), w = Object.keys(q).filter(k => COLS[t].includes(k));
-  return all(`SELECT * FROM (${scoped(t, cid)}) ${w.length ? 'WHERE ' + w.map(k => `${k}=?`).join(' AND ') : ''} ORDER BY id DESC`, ...w.map(k => q[k]));
+  const rows = all(`SELECT * FROM (${scoped(t, cid)}) ${w.length ? 'WHERE ' + w.map(k => `${k}=?`).join(' AND ') : ''} ORDER BY id DESC`, ...w.map(k => q[k]));
+  // Listes : sans le logo ni le tampon propres à un document (images de plusieurs Mo au total sur un compte importé) ; la fiche (/api/documents/:id) les a.
+  if (t === 'documents') for (const r of rows) if (r.data) { delete r.data.logo; delete r.data.cachet; }
+  return rows;
 });
 on('GET', '/api/:t/:id', ({ cid, p }) => own(table(p.t), p.id, cid));
 on('POST', '/api/:t', ({ cid, p, body }) => insert(table(p.t), body, cid));
@@ -2309,6 +2488,9 @@ http.createServer(async (req, res) => {
         ctx.user = userOf(req);
         if (!ctx.user) throw httpErr(401, 'Session expirée : reconnectez-vous.');
         ctx.cid = ctx.user.compte_id;
+        // Essai fini sans formule (ou impayé, résilié) : lecture seule. Restent : payer, se connecter, noter un paiement reçu, demander de l'aide.
+        if (m !== 'GET' && !/^\/api\/(abonnement|auth|me|payments|presentation|boite\/aide)(\/|$)/.test(url.pathname) && !formule(ctx.cid))
+          throw bloque('Votre essai gratuit est terminé : vos devis et factures restent consultables. Choisissez une formule pour en créer de nouveaux.');
       }
       // Anti-CSRF : toute écriture passe par fetch() en JSON, impossible depuis le formulaire d'un autre site.
       if (m !== 'GET' && !opts.raw && !String(req.headers['content-type']).startsWith('application/json')) throw httpErr(415, 'JSON attendu');
@@ -2320,6 +2502,7 @@ http.createServer(async (req, res) => {
         ctx.raw = Buffer.concat(chunks).toString('utf8');
       }
       ctx.body = ctx.raw && !opts.raw ? JSON.parse(ctx.raw) : {};
+      if (ctx.user) droits(ctx.user, ctx.cid, m, url.pathname, ctx.body);
       ctx.p = match.groups || {};
       ctx.q = Object.fromEntries(url.searchParams);
       ctx.res = res;

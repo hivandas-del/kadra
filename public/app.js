@@ -1,5 +1,5 @@
-import { totaux, eur, r2, CATEGORIES, sansPrix, montant } from './calc.js';
-import { renderDoc, renderEdit, docContext, retouches, retouchesDe } from '/templates.js';
+import { totaux, eur, r2, CATEGORIES, sansPrix, montant, ligneVide } from './calc.js';
+import { renderDoc, renderEdit, docContext, retouches, retouchesDe, POLICES, fmtCss, policeDoc, avecTextes, cleTexte } from '/templates.js';
 import { traducteur, observer } from './i18n.js';
 
 // ---------- Outils ----------
@@ -37,8 +37,19 @@ async function api(p, method = 'GET', body, cle) {
   catch { throw sansReseau(); }
   const j = await r.json().catch(() => ({}));
   if (r.status === 401 && !p.startsWith('auth/')) { login(); throw Object.assign(new Error(j.error), { status: 401 }); }
+  if (r.status === 402) formuleBloquee(j.error);
   if (!r.ok) throw Object.assign(new Error(j.error || r.statusText), { status: r.status });
   return j;
+}
+// 402 : ce que la formule ne permet pas (devis dictés du mois, fonction Pro, essai fini) → fenêtre « Voir les formules ».
+// Le toast du même message est alors retenu (sinon il s'affiche en double) ; fenêtre remontrée 10 min plus tard au plus tôt.
+let bloqueMsg = '', bloqueVu = 0;
+function formuleBloquee(msg) {
+  bloqueMsg = msg;
+  if (dlg.open || Date.now() - bloqueVu < 600e3) { bloqueMsg = ''; return; }
+  bloqueVu = Date.now();
+  modal({ title: ME?.formule ? 'Passez à la formule supérieure' : 'Votre essai est terminé', text: h(msg), ok: 'Voir les formules' })
+    .then(v => { if (v) location.hash = '#/abonnement'; });
 }
 
 // ---------- Mode chantier : sans réseau, les dictées de devis et les notes attendent sur l'appareil, puis partent toutes seules ----------
@@ -75,7 +86,7 @@ async function envoyerAttente() {
         garderAtt(attente().filter(x => x.id !== a.id)); fait++;
         toast(a.type === 'devis' ? `Devis dicté sans réseau rédigé : ${r.numero || 'voir Devis'}` : 'Note gardée sans réseau envoyée');
       } catch (e) {
-        if (e.reseau || [401, 409, 429].includes(e.status) || !(e.status < 500)) break; // réessayé plus tard ; rien n'est perdu
+        if (e.reseau || [401, 402, 409, 429].includes(e.status) || !(e.status < 500)) break; // réessayé plus tard ; rien n'est perdu
         toast(`Un élément en attente est refusé : ${e.message}`, 'crit'); // il reste dans la file, les suivants partent
       }
     }
@@ -87,6 +98,7 @@ addEventListener('offline', () => reseau());
 document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && envoyerAttente());
 setInterval(envoyerAttente, 120e3);
 function toast(msg, kind = '') {
+  if (msg && msg === bloqueMsg) return; // déjà dit dans la fenêtre « Voir les formules »
   const t = document.createElement('div');
   t.className = 'toast ' + kind; t.innerHTML = icon(kind === 'crit' ? 'alert' : 'check', 16) + `<span>${h(msg)}</span>`;
   $('#toasts').append(t); setTimeout(() => t.remove(), 4000);
@@ -172,9 +184,9 @@ function modal({ title, text = '', fields = [], ok = 'Valider', danger = false, 
     dlg.showModal();
     $('input:not([type=checkbox]),textarea,select', dlg)?.focus();
     dlg.onclose = () => {
-      if (dlg.returnValue === 'alt') return res({ alt: true });
-      if (dlg.returnValue !== 'ok') return res(null);
       const f = $('form', dlg), v = Object.fromEntries(new FormData(f));
+      if (dlg.returnValue === 'alt') return res({ ...v, alt: true });
+      if (dlg.returnValue !== 'ok') return res(null);
       $$('input[type=checkbox]', f).forEach(c => { v[c.name] = c.checked; });
       res(v);
     };
@@ -214,6 +226,10 @@ document.addEventListener('click', e => {
   if (r && !e.target.closest('a,button,input,select,textarea,label,summary')) location.hash = r.dataset.href;
 });
 // Menus ⋯ et « Options » : fermés par un clic à côté, Échap, ou un clic dans la feuille du document (iframe : seul le blur de la fenêtre le signale).
+// Rôles (le serveur contrôle aussi) : patron = tout ; employé = tout sauf factures, réglages, suppressions ; lecture = consulte. Entreprise d'exemple : tout permis.
+const ROLES = { admin: 'Patron', membre: 'Employé', lecture: 'Lecture seule' };
+function patron() { return ME.user.role === 'admin' || ME.presentation; }
+function peutModifier(d) { return patron() || (ME.user.role === 'membre' && d.type !== 'facture'); }
 const fermerMenus = (garder) => document.querySelectorAll('details.menu[open],details.docopts[open]').forEach(d => d.contains(garder) || d.removeAttribute('open'));
 document.addEventListener('pointerdown', e => fermerMenus(e.target));
 document.addEventListener('keydown', e => e.key === 'Escape' && fermerMenus());
@@ -227,7 +243,7 @@ document.addEventListener('contextmenu', async e => {
   $('.ctxm')?.remove();
   const id = +tr.dataset.href.split('/').pop(), d = await api('documents/' + id).catch(() => null);
   if (!d) return;
-  const isFac = d.type === 'facture', isMod = d.type === 'modele', emise = isFac && !!d.numero;
+  const isFac = d.type === 'facture', isMod = d.type === 'modele', ecrit = peutModifier(d), emise = (isFac && !!d.numero) || !ecrit;
   const statut = async s => { await api('documents/' + id, 'PUT', { statut: s }); toast('Statut mis à jour'); route(); };
   const items = [
     ['file', emise ? 'Ouvrir' : 'Ouvrir et modifier', () => { location.hash = '#/doc/' + id; }],
@@ -241,15 +257,15 @@ document.addEventListener('contextmenu', async e => {
     ['download', 'Télécharger en Word', () => { location.href = `/api/documents/${id}/docx`; }],
     ['download', 'Télécharger en Excel', () => { location.href = `/api/documents/${id}/xlsx`; }],
     ['printer', 'Imprimer', () => open(`/api/documents/${id}/html?print=1`)],
-    !isMod && (!isFac || emise) && ['send', 'Envoyer au client', async () => { if (await sendDialog(id)) route(); }],
+    ecrit && !isMod && (!isFac || emise) && ['send', 'Envoyer au client', async () => { if (await sendDialog(id)) route(); }],
     !isMod && ['link', isFac ? 'Copier le lien de paiement' : 'Copier le lien de signature', async () => { await navigator.clipboard.writeText(`${location.origin}/p/${d.token}`); toast('Lien copié'); }],
-    d.type === 'devis' && '-',
-    d.type === 'devis' && d.statut !== 'envoye' && ['send', 'Marquer comme envoyé', () => statut('envoye')],
-    d.type === 'devis' && d.statut !== 'accepte' && ['check', 'Marquer comme accepté', () => statut('accepte')],
-    d.type === 'devis' && d.statut !== 'refuse' && ['x', 'Marquer comme refusé', () => statut('refuse')],
-    '-',
-    ['copy', 'Dupliquer', async () => { location.hash = '#/doc/' + (await api(`documents/${id}/dupliquer`, 'POST')).id; toast('Copie créée'); }],
-    !emise && ['trash', 'Supprimer', async () => { if (await confirmer(`Supprimer ${d.numero || d.nom || 'ce brouillon'} ?`, 'Cette action est définitive.')) { await api('documents/' + id, 'DELETE'); toast('Document supprimé'); route(); } }],
+    ecrit && d.type === 'devis' && '-',
+    ecrit && d.type === 'devis' && d.statut !== 'envoye' && ['send', 'Marquer comme envoyé', () => statut('envoye')],
+    ecrit && d.type === 'devis' && d.statut !== 'accepte' && ['check', 'Marquer comme accepté', () => statut('accepte')],
+    ecrit && d.type === 'devis' && d.statut !== 'refuse' && ['x', 'Marquer comme refusé', () => statut('refuse')],
+    ecrit && '-',
+    ecrit && ['copy', 'Dupliquer', async () => { location.hash = '#/doc/' + (await api(`documents/${id}/dupliquer`, 'POST')).id; toast('Copie créée'); }],
+    !emise && patron() && ['trash', 'Supprimer', async () => { if (await confirmer(`Supprimer ${d.numero || d.nom || 'ce brouillon'} ?`, 'Cette action est définitive.')) { await api('documents/' + id, 'DELETE'); toast('Document supprimé'); route(); } }],
   ].filter(Boolean);
   const m = document.createElement('div');
   m.className = 'ctxm';
@@ -273,6 +289,7 @@ document.addEventListener('contextmenu', async e => {
 
 // ---------- Avancement des chantiers : une barre et des phrases, sans calcul à faire ----------
 const joursJusqua = d => Math.round((new Date(d + 'T12:00:00') - new Date(today() + 'T12:00:00')) / 864e5);
+const depuis = d => { const n = -joursJusqua(d.slice(0, 10)); return n <= 0 ? 'aujourd’hui' : n === 1 ? 'hier' : `il y a ${n} jours`; };
 function chantierInfo(c) {
   const late = c.statut !== 'termine' && c.date_fin_prevue && c.date_fin_prevue < today();
   return { late, jours: late ? -joursJusqua(c.date_fin_prevue) : 0 };
@@ -492,7 +509,9 @@ function assistant() {
       if (!on) { clearTimeout(attente); clearTimeout(silence); suite = false; } else entendu = false;
       document.body.classList.toggle('ecoute', on); b.setAttribute('aria-label', on ? 'Envoyer maintenant' : 'Parler à Kadra');
     } });
-  addEventListener('keydown', e => { if (e.key === 'Escape' && ecoute()) { couperEcoute(); toast('Écoute annulée'); } });
+  const annuler = () => { taire(); couperEcoute(); toast('Écoute annulée : rien n’est envoyé'); };
+  $('#voixX').onclick = annuler; // phrase ratée : on jette sans l'envoyer
+  addEventListener('keydown', e => { if (e.key === 'Escape' && ecoute()) annuler(); });
 }
 // Récap de ce que Claude a compris : se lit d'un coup d'œil, se valide en un geste. Renvoie 'ok', 'modifier', ou null si annulé.
 async function recap({ title, texte, lignes, alertes = [], corps = '', ok = 'Confirmer', wide = false }) {
@@ -507,6 +526,7 @@ const MODES = ['Virement', 'Chèque', 'Espèces', 'Carte'];
 async function agir(r) {
   const introuvable = quoi => toast(`Je n’ai pas trouvé ${quoi}. Dites le nom comme dans vos fiches, ou faites-le à la main.`, 'crit');
   if (r.action === 'modifier') {
+    if (docOuvert && +docOuvert.id === +r.document_id) return reflechir(docOuvert.ia(r.texte)); // écrit en direct sur la feuille ouverte
     await reflechir(api('ai/devis', 'POST', { transcript: r.texte, doc_id: r.document_id }));
     toast('C’est modifié');
     if (location.hash === '#/doc/' + r.document_id) route();
@@ -811,7 +831,7 @@ const lienExt = (url, t) => `<a href="${url}" target="_blank" rel="noopener">${t
 const AIDE_BOITE = {
   google: { label: 'Code de 16 lettres donné par Google', etapes: [
     `Activez la ${lienExt('https://myaccount.google.com/signinoptions/twosv', 'validation en 2 étapes')} de votre compte Google, si ce n’est pas déjà fait (sans elle, l’étape 2 n’apparaît pas).`,
-    `Ouvrez ${lienExt('https://myaccount.google.com/apppasswords', 'Mots de passe des applications')}, tapez « Kadra », puis Créer. Google affiche un code de 16 lettres.`,
+    `Ouvrez ${lienExt('https://myaccount.google.com/apppasswords', 'Mots de passe des applications')}, tapez « Kadra », puis Créer. Google affiche un code de 16 lettres. <b>Si Google dit « Le paramètre que vous recherchez n’est pas disponible »</b>, c’est que l’étape 1 n’est pas faite.`,
     'Collez ce code ci-dessous. Ce n’est pas votre mot de passe Gmail : vous pourrez le supprimer quand vous voudrez.'] },
   yahoo: { label: 'Code donné par Yahoo', etapes: [
     `Ouvrez la ${lienExt('https://login.yahoo.com/account/security', 'sécurité de votre compte Yahoo')}, puis « Générer un mot de passe d’application ».`,
@@ -835,7 +855,7 @@ async function brancherBoite(first) {
   let v = { email: S.imap_user || ME.user.email, pass: '', host: '' }, err = '';
   for (;;) {
     const a = aideBoite(v.email), etapes = a => a.etapes.map(e => `<li><span>${e}</span></li>`).join('');
-    const p = modal({ title: first ? 'Branchez votre boîte mail' : 'Ma boîte mail', ok: 'Brancher ma boîte',
+    const p = modal({ title: first ? 'Branchez votre boîte mail' : 'Ma boîte mail', ok: 'Brancher ma boîte', alt: 'Je n’y arrive pas',
       text: `Kadra lira les réponses de vos clients et enverra vos devis depuis votre adresse. Deux minutes suffisent.${first ? ' Vous pouvez aussi le faire plus tard dans Paramètres.' : ''}`,
       html: `${field({ name: 'email', label: 'Votre adresse e-mail', type: 'email', value: v.email, required: true })}
 <ol class="etapes" id="bx-et">${etapes(a)}</ol>
@@ -844,6 +864,12 @@ async function brancherBoite(first) {
     $('input[name=email]', dlg).oninput = e => { const n = aideBoite(e.target.value); $('#bx-et').innerHTML = etapes(n); $('#bx-lb').textContent = n.label; };
     const r = await p;
     if (!r) return false;
+    if (r.alt) { // l'équipe Kadra rappelle l'artisan et branche la boîte avec lui
+      const a = await modal({ title: 'On vous aide', ok: 'Me faire rappeler', text: 'L’équipe Kadra vous appelle pour brancher votre boîte avec vous, en quelques minutes.',
+        fields: [{ name: 'tel', label: 'Votre téléphone', type: 'tel', value: S.tel || '', required: true }, { name: 'message', label: 'Quand vous appeler ? (facultatif)', placeholder: 'Ex. après 18 h' }] });
+      if (!a) { v = { ...v, ...r }; continue; }
+      try { await api('boite/aide', 'POST', { ...a, boite: r.email, erreur: err }); toast('C’est noté : on vous rappelle très vite'); return false; } catch (e) { toast(e.message); v = { ...v, ...r }; continue; }
+    }
     v = r;
     toast('Kadra vérifie votre boîte mail…');
     try { S = await api('boite/brancher', 'POST', v); toast('Boîte mail branchée'); return true; } catch (e) { err = e.message; }
@@ -856,6 +882,10 @@ const emptyData = () => ({
 });
 
 // ---------- Coque de l'application ----------
+const etatAbo = () => { // une ligne sous « Mon abonnement » dans le menu du profil
+  const a = ME.abo || {}, j = Math.ceil((Date.parse(a.essai_fin) - Date.now()) / 864e5);
+  return a.statut === 'actif' ? `Formule ${a.nom || ''}` : a.statut === 'impaye' ? 'Paiement refusé' : a.statut === 'resilie' ? 'Résilié' : j > 0 ? `Essai gratuit : encore ${plural(j, 'jour')}` : 'Essai terminé';
+};
 const NAV = [
   ['', 'Tableau de bord', 'home'], ['analyse', 'Analyse', 'chart'], ['agenda', 'Agenda', 'calendar'], ['notes', 'Notes', 'note'], ['mails', 'E-mails', 'mail'], ['chantiers', 'Chantiers', 'helmet'],
   ['Documents'], ['devis', 'Devis', 'file'], ['factures', 'Factures', 'receipt'], ['depenses', 'Dépenses', 'cart'], ['modeles', 'Devis types', 'layers'],
@@ -865,9 +895,10 @@ function shell() {
   $('#app').innerHTML = `<div class="shell">
 <aside class="side" id="side" aria-label="Navigation">
   <a class="mark" href="#/">${LOGO}<span>Kadra</span></a>
-  ${[...NAV, ...(ME.kadra ? [['Kadra'], ['kadra', 'Modèles à reproduire', 'layout']] : [])].map(([r, l, ic]) => (l ? `<a class="nav" href="#/${r}" data-r="${r}">${icon(ic)}${l}<em class="badge" data-badge="${r}" hidden></em></a>` : `<div class="grp">${r}</div>`)).join('')}
+  ${[...NAV, ...(ME.kadra ? [['Kadra'], ['kadra', 'Demandes des artisans', 'layout']] : [])].map(([r, l, ic]) => (l ? `<a class="nav" href="#/${r}" data-r="${r}">${icon(ic)}${l}<em class="badge" data-badge="${r}" hidden></em></a>` : `<div class="grp">${r}</div>`)).join('')}
   <button class="nav inst" data-install data-installer hidden>${icon('download')}Installer l’appli</button>
-  <div class="me">${avatar(ME.user.nom || ME.user.email)}<div><b>${h(ME.user.nom || ME.user.email)}</b><small>${h(ME.entreprise)}</small></div>
+  <div class="me"><details class="menu pmenu"><summary title="Mon profil">${avatar(ME.user.nom || ME.user.email)}<div><b>${h(ME.user.nom || ME.user.email)}</b><small>${h(ME.entreprise)}${ME.user.role !== 'admin' ? ' · ' + ROLES[ME.user.role] : ''}</small></div></summary>
+  <div class="mp"><a href="#/abonnement">${icon('card', 16)}<span>Mon abonnement<small>${h(etatAbo())}</small></span></a><a href="#/parametres/compte">${icon('key', 16)}Mon compte</a><a href="#/parametres">${icon('sliders', 16)}Paramètres</a><hr><button data-out class="danger">${icon('logout', 16)}Se déconnecter</button></div></details>
   <a class="nav-ic" href="#/parametres" data-r="parametres" title="Paramètres" aria-label="Paramètres">${icon('sliders')}</a><button id="logout" title="Se déconnecter" aria-label="Se déconnecter">${icon('logout')}</button></div>
 </aside>
 <div class="main">
@@ -877,12 +908,15 @@ function shell() {
 </div>
 <button class="voix" id="voix" aria-label="Parler à Kadra" title="Parler à Kadra"><span class="o">${icon('mic', 24)}</span><span class="t">Parler à Kadra</span><i class="ondes" aria-hidden="true"><b></b><b></b><b></b><b></b></i>
   <span class="l">J’écoute… appuyez pour envoyer</span><span class="r">Kadra réfléchit…</span></button>
+<button class="voix-x" id="voixX" type="button">${icon('x', 16)}Annuler</button>
 <nav class="tabbar" aria-label="Navigation rapide">
   <a href="#/">${icon('home', 22)}Accueil</a><a href="#/agenda">${icon('calendar', 22)}Agenda</a>
   <button class="fab" data-talk aria-label="Parler à Kadra">${icon('mic', 26)}</button>
   <a href="#/devis">${icon('file', 22)}Devis</a><button id="openSide">${icon('menu', 22)}Menu<em class="badge dot" data-badge="menu" hidden></em></button>
 </nav></div>`;
-  $('#logout').onclick = async () => { await api('auth/logout', 'POST'); login(); };
+  document.body.classList.toggle('lecture', ME.user.role === 'lecture' && !ME.presentation); // cache le micro de Kadra (il agit)
+  $('#logout').onclick = $('[data-out]').onclick = async () => { await api('auth/logout', 'POST'); login(); };
+  $$('.pmenu a').forEach(a => { a.onclick = () => { a.closest('details').open = false; $('#side').classList.toggle('open', false); }; });
   $('#openK').onclick = palette;
   assistant();
   $('#openSide').onclick = () => $('#side').classList.toggle('open');
@@ -1208,7 +1242,6 @@ async function changerRaccourcis() {
 async function dashboard() {
   const k = await api('dashboard');
   const enRetard = k.chantiers.filter(c => chantierInfo(c).late);
-  const depuis = d => { const n = -joursJusqua(d.slice(0, 10)); return n <= 0 ? 'aujourd’hui' : n === 1 ? 'hier' : `il y a ${n} jours`; };
   // Boutons en toutes lettres sous chaque ligne : le 1er = ce que Kadra propose, le 2e = l'autre choix
   const bt = (attr, t, autre) => `<button class="btn sm ${autre ? 'ghost' : 'primary'}" ${attr}>${t}</button>`, va = href => `data-go="${href}"`;
   const quandRdv = r => new Date(r.debut.length > 10 ? r.debut : r.debut + 'T12:00').toLocaleDateString(LOC, { weekday: 'long', day: 'numeric', month: 'long' }) + (r.debut.length > 10 ? ' à ' + r.debut.slice(11, 16) : '');
@@ -1282,7 +1315,7 @@ ${c.statut === 'a_venir' ? '' : `<span class="ring${late ? ' late' : ''}" style=
 ${groupes.length > 1 ? `<div class="seg filtres" role="group" aria-label="Sujet"><button data-g="" class="on">Tout <em>${nbTodo}</em></button>${groupes.map(g => `<button data-g="${g.g}">${g.l} <em>${g.n || g.items.length}</em></button>`).join('')}</div>` : ''}
 ${groupes.length ? `<ul class="lig fit">${groupes.flatMap(g => g.items.map(i => ligne(i, g))).join('')}</ul>`
     : `<div class="empty fait"><span class="ok">${icon('check', 30)}</span><p><b>Tout est à jour.</b><br>Rien en retard, aucun message à lire.</p></div>`}</section>
-<section class="box rdv${on('rdv')}" data-lien="#/agenda"><div class="bh"><h2>Aujourd’hui</h2><button class="btn ghost sm icon" id="addrdv" title="Ajouter un rendez-vous" aria-label="Ajouter un rendez-vous">${icon('plus', 16)}</button>${plus}</div>
+<section class="box rdv${on('rdv')}" data-lien="#/agenda"><div class="bh"><h2>Aujourd’hui</h2><a class="btn ghost sm icon" href="#/carte" title="Carte des visites" aria-label="Carte des visites">${icon('pin', 16)}</a><button class="btn ghost sm icon" id="addrdv" title="Ajouter un rendez-vous" aria-label="Ajouter un rendez-vous">${icon('plus', 16)}</button>${plus}</div>
 <ul class="evs fit">${auj.length ? evs(auj) : '<li class="rien">Aucun rendez-vous aujourd’hui.</li>'}${ensuite.length ? `<li class="sep">Ensuite</li>${evs(ensuite, true)}` : ''}</ul></section>
 <section class="box ch${on('ch')}" data-lien="#/chantiers"><div class="bh"><h2>Vos chantiers</h2>${plus}</div>
 ${k.chantiers.length ? `<ul class="lig fit">${k.chantiers.map(chLigne).join('')}</ul>` : `<p class="muted">Aucun chantier en cours. Un devis signé crée son chantier automatiquement.</p>`}</section>
@@ -1484,12 +1517,20 @@ async function nouveau(baseId) {
   <div class="row"><label class="btn" title="Une photo de la pièce, du chantier ou d’un plan coté">${icon('image', 16)}Ajouter une photo<input type="file" id="ph" accept="image/*" multiple hidden></label>
   <button class="btn yellow big" id="go">${icon('sparkle')}Rédiger le devis</button></div>
   <button class="vide" id="vide">ou partir d’un devis vide</button>
+  <a class="vide" style="text-align:center" id="quota" href="#/abonnement" hidden></a>
   ${(S.style?.devis?.length || S.regles?.length) ? `<a class="vide" style="text-align:center" href="#/parametres/style">${icon('sparkle', 13)} Kadra écrit comme vous : ${plural((S.style?.devis?.length || 0) + (S.regles?.length || 0), 'habitude')} retenue${(S.style?.devis?.length || 0) + (S.regles?.length || 0) > 1 ? 's' : ''}</a>` : ''}
 </section>
 <aside class="paper" id="live" hidden><div class="bar">${icon('sparkle', 16)}<span id="lst">Kadra rédige votre devis…</span></div><iframe id="lpv" title="Devis en cours de rédaction"></iframe></aside>
 </div>`;
   const txt = $('#txt');
   const ETAT = 'Appuyez et parlez.';
+  // Formule Essentiel : devis dictés du mois, visibles avant de parler (la limite ne tombe pas par surprise)
+  if (ME.formule === 'essentiel') api('abonnement').then(q => {
+    const el = $('#quota'), reste = q.dictes_max - q.dictes;
+    if (!el) return;
+    el.hidden = false;
+    el.textContent = reste > 0 ? `${plural(q.dictes, 'devis dicté', 'devis dictés')} sur ${q.dictes_max} ce mois-ci · dictée sans limite avec Pro` : `Vos ${q.dictes_max} devis dictés du mois sont utilisés · passez à Pro pour continuer`;
+  }).catch(() => {});
   // Photos du chantier ou d'un plan, lues par Kadra avec la dictée (1600 px : les cotes d'un plan restent lisibles)
   let photos = [];
   const montrerPhotos = () => { $('#phs').innerHTML = photos.map((p, i) => `<span><img src="${p}" alt="Photo ${i + 1}"><button data-i="${i}" title="Enlever la photo" aria-label="Enlever la photo ${i + 1}">${icon('x', 14)}</button></span>`).join(''); };
@@ -1519,7 +1560,7 @@ async function nouveau(baseId) {
   // Lit la réponse en flux ; rend l'id du devis enregistré (null si la session a expiré).
   const lire = async (r, sansRecul) => {
     if (r.status === 401) { login(); return null; }
-    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+    if (!r.ok) { const e = (await r.json().catch(() => ({}))).error || r.statusText; if (r.status === 402) formuleBloquee(e); throw new Error(e); }
     const rd = r.body.pipeThrough(new TextDecoderStream()).getReader();
     let reste = '', cache = null;
     for (;;) {
@@ -1538,7 +1579,9 @@ async function nouveau(baseId) {
   const montrer = () => { $('#dictee').classList.add('live'); $('#live').hidden = false; };
   // Pendant la dictée, à chaque phrase finie, Kadra remplit le devis à côté (un seul à la fois ; le dernier texte gagne).
   // « Rédiger le devis » reprend ensuite ce devis sans attendre si rien n'a changé depuis.
-  let ap = null, encore = false, dernier = '', fini = false;
+  // Aperçu lancé après 3 s sans nouvelle phrase (avant : à chaque phrase, soit 8 à 10 rédactions par devis).
+  let ap = null, encore = false, dernier = '', fini = false, pause;
+  const attendre = () => { clearTimeout(pause); pause = setTimeout(() => previsu(), 3000); };
   const previsu = async () => {
     const t = txt.value.trim();
     if (!txt.isConnected) return;
@@ -1575,8 +1618,8 @@ async function nouveau(baseId) {
   mic($('#mic'), {
     initial: () => txt.value, canvas: $('#wave'),
     onState: on => { $('#state').textContent = on ? 'Je vous écoute… Appuyez pour terminer.' : ETAT; },
-    onLive: (f, i) => { const neuf = f !== txt.value; txt.value = f; $('#interim').textContent = i; if (neuf) previsu(); },
-    onFinal: f => { $('#interim').textContent = ''; if (f) txt.value = f; previsu(); },
+    onLive: (f, i) => { const neuf = f !== txt.value; txt.value = f; $('#interim').textContent = i; if (neuf) attendre(); },
+    onFinal: f => { $('#interim').textContent = ''; if (f) txt.value = f; clearTimeout(pause); previsu(); },
   });
   $('#go').onclick = gen;
   if (dicteeVocale) { txt.value = dicteeVocale; dicteeVocale = ''; gen(); }
@@ -1767,32 +1810,103 @@ async function sendDialog(id) {
 
 const TVAS = [0, 5.5, 10, 20];
 // Habillage de la feuille dans la fiche document : page posée sur fond gris, textes modifiables signalés au survol (rien de tout ça au PDF).
+// Barre de mise en forme de la fiche document : icônes d'alignement, pot de peinture, palettes (couleur de l'entreprise en premier)
+const alignIc = a => `<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">${[12, 8, 12, 8].map((w, i) => { const W = a === 'justify' ? 12 : w, x = a === 'left' || a === 'justify' ? 2 : a === 'right' ? 14 - W : 8 - W / 2; return `<rect x="${x}" y="${3 + i * 3}" width="${W}" height="1.6" rx=".8" fill="currentColor"/>`; }).join('')}</svg>`;
+const FOND_IC = '<svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><path d="M7 1.5 13 7.5 8 12.5 2 6.5z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M2.5 7h10" stroke="currentColor" stroke-width="1.5"/><path d="M14 10s1.5 2 1.5 3a1.5 1.5 0 0 1-3 0c0-1 1.5-3 1.5-3z" fill="currentColor"/></svg>';
+const COUL_TEXTE = ['#1d1d1b', '#555555', '#999999', '#ffffff', '#14213d', '#2f5bea', '#c0362c', '#e8590c', '#2f9e44', '#7048e8'];
+const cleCoul = () => 'kadra_couleurs_' + ME.user.id;
+const COUL_FOND = ['#f1f3f5', '#dee2e6', '#e7edfd', '#d0dcff', '#fff3bf', '#ffe8cc', '#ebfbee', '#ffe3e3', '#14213d', '#1d1d1b'];
+// Couleurs (#rrggbb ou rgb(…)) trouvées dans un texte : celles déjà mises dans un document ou une mise en page
+const couleursDans = s => [...String(s).matchAll(/#[0-9a-f]{6}\b|rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*1\s*)?\)/gi)]
+  .map(m => m[1] ? '#' + [m[1], m[2], m[3]].map(x => (+x).toString(16).padStart(2, '0')).join('') : m[0]);
+// Palette de couleurs (texte ou fond) : couleur de l'entreprise, couleurs de base, puis « Déjà utilisées » (dernières choisies sur cet appareil,
+// puis celles de `utilisees`), « Autre couleur » au besoin. `aucun` = libellé du bouton qui retire la couleur (absent = pas de bouton).
+function ouvrirPalette(btn, k, { couleur, utilisees = [], aucun, choisir }) {
+  const ouverte = document.querySelector('.fpop');
+  ouverte?.fermer();
+  if (ouverte?.dataset.k === k && ouverte.btn === btn) return;
+  const ok = (x, i, a) => /^#[0-9a-f]{6}$/.test(x || '') && a.indexOf(x) === i;
+  const liste = [couleur, ...(k === 'c' ? COUL_TEXTE : COUL_FOND)].map(x => x && String(x).toLowerCase()).filter(ok);
+  let mes = []; try { mes = JSON.parse(localStorage.getItem(cleCoul()) || '[]'); } catch {}
+  const recents = [...mes, ...utilisees].map(x => String(x).toLowerCase()).filter(ok).slice(0, 12);
+  const pastille = (c, t) => `<button data-pc="${c}" style="background:${c}" title="${t || c}" aria-label="${c}"></button>`;
+  const p = document.createElement('div');
+  p.className = 'fpop'; p.dataset.k = k; p.btn = btn;
+  p.innerHTML = `${aucun ? `<button class="fpn" data-pc="">${aucun}</button>` : ''}<div class="fpg">${liste.map((c, i) => pastille(c, i === 0 && c === couleur?.toLowerCase() ? 'Couleur de votre entreprise' : '')).join('')}</div>${recents.length ? `<div class="fpt">Déjà utilisées</div><div class="fpg">${recents.map(c => pastille(c)).join('')}</div>` : ''}<label class="fpa">Autre couleur <input type="color"></label>`;
+  document.body.append(p);
+  const r = btn.getBoundingClientRect();
+  Object.assign(p.style, { left: Math.max(8, Math.min(r.left, innerWidth - p.offsetWidth - 8)) + 'px', top: r.bottom + 6 + 'px' });
+  const dehors = e => { if (!p.contains(e.target) && !btn.contains(e.target)) p.fermer(); }, esc = e => { if (e.key === 'Escape') p.fermer(); };
+  p.fermer = () => { p.remove(); removeEventListener('pointerdown', dehors, true); removeEventListener('keydown', esc); removeEventListener('hashchange', p.fermer); };
+  const prendre = v => {
+    p.fermer();
+    if (v) try { localStorage.setItem(cleCoul(), JSON.stringify([v.toLowerCase(), ...mes.filter(x => x !== v.toLowerCase())].slice(0, 12))); } catch {}
+    choisir(v);
+  };
+  p.onmousedown = e => { if (e.target.closest('button')) e.preventDefault(); }; // garde la sélection du texte (éditeur de mise en page)
+  p.onclick = e => { const b = e.target.closest('[data-pc]'); if (b) prendre(b.dataset.pc); };
+  p.querySelector('input').onchange = e => prendre(e.target.value);
+  addEventListener('pointerdown', dehors, true); addEventListener('keydown', esc); addEventListener('hashchange', p.fermer);
+}
 const DOC_ED_CSS = `<style>
 .kd-sug{position:absolute;z-index:9;background:#fff;border:1px solid #dde2ec;border-radius:12px;box-shadow:0 10px 30px rgba(20,27,45,.16);padding:4px;font:14px system-ui;max-width:460px}
 .kd-sug div{padding:7px 10px;border-radius:8px;cursor:pointer;display:flex;justify-content:space-between;gap:14px}.kd-sug div.on,.kd-sug div:hover{background:#eef2fd}.kd-sug small{color:#5a6478;white-space:nowrap}
 html{background:#e9edf4}body{background:transparent!important;padding:28px 12px 44px;margin:0}
-.page{background:#fff;box-shadow:0 1px 3px rgba(20,27,45,.08),0 14px 36px rgba(20,27,45,.08);border-radius:4px;min-height:1050px;padding:var(--ed-marge,44px 48px)!important;overflow:visible}
+.page{background:#fff;box-shadow:0 1px 3px rgba(20,27,45,.08),0 14px 36px rgba(20,27,45,.08);border-radius:4px;min-height:297mm;padding:var(--ed-marge,44px 48px)!important;overflow:visible}
 .ed{outline:none;border-radius:3px;min-width:.6em;padding:0 1px;cursor:text;transition:background-color .1s}
 .ed:hover{background:rgba(47,91,234,.08)}.ed:focus{background:rgba(47,91,234,.1);box-shadow:0 0 0 1.5px rgba(47,91,234,.55)}
 .ed:empty::before{content:attr(data-ph);color:#9aa3b5;font-style:italic}.ed.ml{white-space:pre-line}.desc .ed{display:inline}
 tr:not(:hover):not(:focus-within) .desc .ed:empty{display:none}.ed.opt:empty::before{opacity:.6}
+.ed-txt{padding:0}.ed-txt:empty::before{text-decoration:line-through;opacity:.7}
 .ed-tools{position:absolute;left:100%;top:0;display:none;gap:1px;background:#fff;background-clip:padding-box;border:1px solid #dde2ec;border-left:12px solid transparent;
   border-radius:9px;padding:2px;box-shadow:0 4px 14px rgba(20,27,45,.1);z-index:2;white-space:nowrap}
 tr:hover .ed-tools,tr:focus-within .ed-tools{display:flex}
 .ed-tools button{font:14px system-ui;border:0;background:none;width:28px;height:28px;border-radius:7px;cursor:pointer;color:#5a6478}
 .ed-tools button:hover{background:#eef1f7;color:#141b2d}.ed-tools button[data-act=del]:hover{background:#fce8e6;color:#c0362c}
-.ed-add{display:flex;gap:8px;margin:-6px 0 16px}
+.ed-add{display:flex;gap:6px;height:0;margin:0;padding-left:8px;position:relative;z-index:2;opacity:0;transition:opacity .15s}
+[data-zone=lignes]:hover .ed-add,[data-zone=lignes]:focus-within .ed-add{opacity:1}@media (hover:none){.ed-add{opacity:1}}
 img.logo,img.cachet,img.cachet-sign{cursor:move;touch-action:none;-webkit-user-drag:none;user-select:none}
 img.logo:hover,img.cachet:hover,img.cachet-sign:hover{outline:2px dashed rgba(47,91,234,.7);outline-offset:2px}
 .ed-al{position:absolute;left:50%;bottom:100%;transform:translateX(-50%);display:none;gap:1px;background:#fff;border:1px solid #dde2ec;border-radius:9px;padding:2px;box-shadow:0 4px 14px rgba(20,27,45,.12);z-index:3;white-space:nowrap}
 th:hover .ed-al{display:flex}.ed-al button{font:13px system-ui;border:0;background:none;width:26px;height:24px;border-radius:6px;cursor:pointer;color:#5a6478}.ed-al button:hover{background:#eef1f7;color:#141b2d}
-.ed-add button{font:600 13px system-ui;border:1px dashed #b9c4dc;background:#fff;color:#2448c4;border-radius:999px;padding:7px 15px;cursor:pointer}
+.ed-add button{font:600 13px system-ui;border:1px dashed #b9c4dc;background:#fff;color:#2448c4;border-radius:999px;padding:3px 11px;height:26px;cursor:pointer;box-shadow:0 2px 8px rgba(20,27,45,.12)}
 .ed-add button:hover{background:#e7edfd;border-style:solid}
 .ed-date,.ed-tva{font:inherit;color:inherit;border:0;background:transparent;padding:0 2px;border-radius:3px;cursor:pointer}
 .ed-tva{text-align:right;-webkit-appearance:none;appearance:none}.ed-date:hover,.ed-tva:hover{background:rgba(47,91,234,.08)}
 .ed-tvabis{font-size:11px;color:#6b7487;margin-top:2px}.ed-vide{color:#9aa3b5;font-style:italic;text-align:center;padding:18px!important}
+.kd-csel{outline:2px solid rgba(47,91,234,.6)!important;outline-offset:-2px}
+.kd-saut{position:absolute;pointer-events:none;z-index:4}
+.kd-saut::after{content:attr(data-p);position:absolute;white-space:nowrap;font:600 11px/1 system-ui;color:#5a6478}
+.kd-blanc{background:#fff}.kd-bande{background:#e9edf4;box-shadow:inset 0 8px 8px -8px rgba(20,27,45,.25),inset 0 -8px 8px -8px rgba(20,27,45,.25)}
+.kd-bande::after{left:50%;top:50%;transform:translate(-50%,-50%) scale(var(--kz,1))}
+.kd-p1::after{right:22px;top:10px;background:#f1f3f7;border:1px solid #e1e5ee;border-radius:999px;padding:6px 11px;transform:scale(var(--kz,1));transform-origin:right top}
+@media print{.kd-saut{display:none}}
 @media (max-width:760px){.page{padding:22px 16px!important}.ed-tools{left:auto;right:0;top:-34px;border-left-width:1px}}
 </style>`;
+// Feuille mise à la largeur A4 avec les marges du PDF (règle @page du modèle)
+function enA4(pg) {
+  if (!pg) return null;
+  let m; for (const s of pg.ownerDocument.styleSheets) try { for (const r of s.cssRules) if (r.type === 6) m = r.style; } catch {}
+  pg.style.setProperty('width', '210mm', 'important'); pg.style.setProperty('max-width', 'none', 'important');
+  if (m && parseFloat(m.marginTop)) pg.style.setProperty('padding', `${m.marginTop} ${m.marginRight} ${m.marginBottom} ${m.marginLeft}`, 'important');
+  return pg;
+}
+// Où commence chaque page suivante (px depuis le haut du contenu) dans une feuille A4 non zoomée, comme Chrome imprime : une ligne du tableau,
+// les totaux, la signature ne sont jamais coupés, l'en-tête du tableau est répété. ponytail: un long paragraphe peut couper une ligne plus tôt.
+function debutsDePage(pg) {
+  const MM = 96 / 25.4, cs = getComputedStyle(pg), pt = parseFloat(cs.paddingTop), H = 297 * MM - pt - parseFloat(cs.paddingBottom), top0 = pg.getBoundingClientRect().top + pt;
+  const pos = e => { const b = e.getBoundingClientRect(); return [b.top - top0, b.bottom - top0]; };
+  const els = [...pg.querySelectorAll('*')], fin = Math.max(0, ...els.map(e => pos(e)[1]));
+  const blocs = els.filter(e => /^(TR|IMG)$/.test(e.tagName) || /avoid/.test(getComputedStyle(e).breakInside) || (!e.children.length && e.getBoundingClientRect().height < 40)).map(pos).filter(([a, b]) => b > a);
+  const tetes = [...pg.querySelectorAll('thead')].map(t => [...pos(t), pos(t.closest('table'))[1]]);
+  const ys = []; let debut = 0;
+  while (debut + H < fin - 2 && ys.length < 40) {
+    const lim = debut + H, coupe = blocs.filter(([a, b]) => a < lim && b > lim && a > debut + H / 3); // plus haut qu'une page : Chrome le coupe
+    const y = coupe.length ? Math.min(...coupe.map(b => b[0])) : lim, t = tetes.find(([, b, f]) => y >= b - 1 && y < f);
+    ys.push(y); debut = y - (t ? t[1] - t[0] : 0);
+  }
+  return ys;
+}
 async function editDoc(id) {
   const d = await api('documents/' + id);
   const [tpls, cat, clients, pays] = await Promise.all([api('templates'), api('catalog'), api('clients'), d.type === 'facture' ? api('payments?document_id=' + id) : []]);
@@ -1802,36 +1916,38 @@ async function editDoc(id) {
   // Devis en 3 gammes : data.lignes = la gamme affichée (même tableau, donc chaque modification va dans la bonne gamme)
   const G = () => (isDevis && !d.signature && d.data.gammes?.length > 1 ? d.data.gammes : null);
   if (G()) { if (!G()[d.data.gamme]) d.data.gamme = 1; G()[d.data.gamme].lignes = d.data.lignes; }
-  const emise = isFac && !!d.numero, reste = r2(d.total_ttc - (d.regle || 0));
+  // verrou = le rôle ne permet pas de modifier ce document : la fiche s'affiche comme une facture émise (lecture seule)
+  const emiseVraie = isFac && !!d.numero, verrou = !peutModifier(d), emise = emiseVraie || verrou, reste = r2(d.total_ttc - (d.regle || 0));
+  const fac = patron(), ecrit = !verrou; // fac = droit sur les factures (patron) ; ecrit = droit de modifier ce document
   // Actions courantes en boutons à côté de PDF ; le reste dans le menu ⋯
-  const signe = isDevis && d.statut === 'accepte', relance = emise && !isAvoir && reste > 0;
+  const signe = isDevis && d.statut === 'accepte', relance = fac && emiseVraie && !isAvoir && reste > 0;
   const enLigne = [['printer', 'Imprimer', 'print'], ['download', 'Word', 'docx'], ['download', 'Excel', 'xlsx'],
-    signe && ['receipt', 'Facture d’acompte', 'acompte'], relance && ['send', 'Relancer', 'relancer']].filter(Boolean);
+    fac && signe && ['receipt', 'Facture d’acompte', 'acompte'], relance && ['send', 'Relancer', 'relancer']].filter(Boolean);
   const menu = [
     !isMod && ['link', isFac ? 'Copier le lien de paiement' : 'Copier le lien de signature', 'link'],
-    isDevis && '-', isDevis && !signe && ['receipt', 'Facture d’acompte', 'acompte'], isDevis && ['receipt', 'Situation de travaux (avancement)', 'situation'], isDevis && ['receipt', 'Facture finale', 'solde'],
-    isDevis && (d.chantier_id ? ['helmet', 'Voir le chantier', 'gochantier'] : ['helmet', 'Créer le chantier', 'chantier']),
-    isDevis && !d.signature && (G() ? ['layers', 'Retirer les gammes', 'sansgammes'] : ['sparkle', 'Proposer 3 gammes au client', 'gammes']),
-    isDevis && ['layers', 'Enregistrer comme devis type', 'tomod'],
-    emise && '-', emise && ['code', 'Télécharger le Factur-X (XML)', 'xml'],
-    emise && !isAvoir && ['undo', 'Créer un avoir', 'avoir'],
+    isDevis && fac && '-', isDevis && fac && !signe && ['receipt', 'Facture d’acompte', 'acompte'], isDevis && fac && ['receipt', 'Situation de travaux (avancement)', 'situation'], isDevis && fac && ['receipt', 'Facture finale', 'solde'],
+    isDevis && (d.chantier_id ? ['helmet', 'Voir le chantier', 'gochantier'] : ecrit && ['helmet', 'Créer le chantier', 'chantier']),
+    isDevis && ecrit && !d.signature && (G() ? ['layers', 'Retirer les gammes', 'sansgammes'] : ['sparkle', 'Proposer 3 gammes au client', 'gammes']),
+    isDevis && ecrit && ['layers', 'Enregistrer comme devis type', 'tomod'],
+    emiseVraie && '-', emiseVraie && ['code', 'Télécharger le Factur-X (XML)', 'xml'],
+    fac && emiseVraie && !isAvoir && ['undo', 'Créer un avoir', 'avoir'],
     isFac && d.parent_id && ['file', isAvoir ? 'Voir la facture d’origine' : 'Voir le devis', 'parent'], isFac && d.chantier_id && ['helmet', 'Voir le chantier', 'gochantier'],
-    '-', ['copy', 'Dupliquer', 'dup'], !emise && ['trash', 'Supprimer', 'del'],
+    ecrit && '-', ecrit && ['copy', 'Dupliquer', 'dup'], ecrit && patron() && !emise && ['trash', 'Supprimer', 'del'],
   ].filter(Boolean).filter((m, i, a) => m !== '-' || (i > 0 && a[i - 1] !== '-'));
   // Annuler / Rétablir, Options et TVA en tête, avec les autres boutons
   head(`${kindLabel(d)} ${isMod ? d.nom || '' : d.numero || '(brouillon)'}`, `${h(d.data.client.nom || 'Client à renseigner')}, <b id="subttc">${eur(d.total_ttc)}</b> TTC ${pill(d)} <span id="saved" class="muted" aria-live="polite"></span>`,
     `${emise ? '' : `<button class="btn icon" id="undo" disabled aria-label="Annuler" title="Annuler (Ctrl Z)">${icon('undo', 16)}</button><button class="btn icon" id="redo" disabled aria-label="Rétablir" title="Rétablir (Ctrl Y)">${icon('redo', 16)}</button>`}
-${emise || S.franchise_tva ? '' : `<label class="btn tvabtn" title="TVA de tout le document">TVA<select id="tvadoc" aria-label="TVA de tout le document"><option value="" disabled>Plusieurs taux</option>${TVAS.map(t => `<option value="${t}">${String(t).replace('.', ',')} %</option>`).join('')}</select></label>`}
-<details class="docopts"><summary class="btn">${icon('sliders', 16)}Options</summary><div class="docopts-in">
+${emise || S.franchise_tva ? '' : `<label class="btn tvabtn" title="TVA de tout le document : choisissez dans la liste ou tapez un taux">TVA<input id="tvadoc" list="tvas" inputmode="decimal" autocomplete="off" aria-label="TVA de tout le document"><datalist id="tvas">${TVAS.map(t => `<option value="${String(t).replace('.', ',')}">`).join('')}</datalist>%</label>`}
+${verrou ? '' : `<details class="docopts"><summary class="btn">${icon('sliders', 16)}Options</summary><div class="docopts-in">
    ${isMod ? '<label class="f"><span>Nom du devis type</span><input data-o="nom" style="width:200px"></label>' : ''}
    ${emise ? '' : `<label class="f"><span>Remise %</span><input type="number" step="0.1" min="0" data-o="data.remise_pct" data-num></label>`}
    ${isFac || emise ? '' : '<label class="f"><span>Acompte %</span><input type="number" step="1" min="0" data-o="data.acompte_pct" data-num></label>'}
    ${isFac && !isAvoir && !emise ? '<label class="f"><span>Retenue de garantie %</span><input type="number" step="1" min="0" max="5" data-o="data.retenue_pct" data-num placeholder="0 ou 5"></label>' : ''}
    <label class="f"><span>Mise en page</span><select data-o="template_id" data-num>${tpls.map(t => `<option value="${t.id}">${h(t.nom)}</option>`).join('')}</select></label>
-  </div></details>
+  </div></details>`}
 <a class="btn" href="/api/documents/${id}/pdf" target="_blank" rel="noopener">${icon('download', 16)}PDF</a>
 ${enLigne.map(m => `<button class="btn" data-act="${m[2]}">${icon(m[0], 16)}${m[1]}</button>`).join('')}
-${isMod ? `<a class="btn yellow" href="#/nouveau/${id}">${icon('mic')}Faire un devis avec ce modèle</a>` : `<button class="btn primary" id="send">${icon('send', 16)}${isFac && !emise ? 'Émettre et envoyer' : 'Envoyer'}</button>`}
+${verrou ? '' : isMod ? `<a class="btn yellow" href="#/nouveau/${id}">${icon('mic')}Faire un devis avec ce modèle</a>` : `<button class="btn primary" id="send">${icon('send', 16)}${isFac && !emise ? 'Émettre et envoyer' : 'Envoyer'}</button>`}
 <details class="menu"><summary class="btn icon" aria-label="Plus d’actions">${icon('more')}</summary><div class="mp">${menu.map(m => (m === '-' ? '<hr>' : `<button data-act="${m[2]}" class="${m[2] === 'del' ? 'danger' : ''}">${icon(m[0], 16)}${m[1]}</button>`)).join('')}</div></details>`);
 
   const steps = isDevis ? [['brouillon', 'Brouillon'], ['envoye', 'Envoyé'], ['accepte', 'Accepté'], ['refuse', 'Refusé']] : isFac ? [['brouillon', 'Brouillon'], ['envoyee', isAvoir ? 'Émis' : 'Émise']] : [];
@@ -1841,9 +1957,28 @@ ${isMod ? `<a class="btn yellow" href="#/nouveau/${id}">${icon('mic')}Faire un d
 <div class="docwrap">
  ${d.signature ? `<div class="ask" style="background:var(--good-t);border-color:#bfe3bf">${icon('check')}<div>Signé en ligne par <b>${h(d.signe_par)}</b> le ${new Date(d.signe_le).toLocaleString('fr-FR')}.</div></div>` : ''}
  ${d.data.importe ? `<div class="ask" style="background:var(--plan-t);border-color:transparent">${icon('upload')}<div>Repris de votre ancien logiciel le ${dfr(d.data.importe.le)}. <a href="/api/documents/${id}/original" target="_blank" rel="noopener">Voir l’original</a></div></div>` : ''}
- ${emise ? `<div class="ask">${icon('shield')}<div>${isAvoir ? 'Avoir émis' : 'Facture émise'} : la loi interdit de la modifier ou de la supprimer. ${isAvoir ? '' : 'Pour corriger, créez un avoir (menu ⋯).'}</div></div>` : ''}
+ ${verrou ? `<div class="ask">${icon('shield')}<div>${ME.user.role === 'lecture' ? 'Votre accès est en lecture seule' : 'Les factures sont réservées au patron'} : vous pouvez consulter ce document et le télécharger, pas le modifier.</div></div>` : emise ? `<div class="ask">${icon('shield')}<div>${isAvoir ? 'Avoir émis' : 'Facture émise'} : la loi interdit de la modifier ou de la supprimer. ${isAvoir ? '' : 'Pour corriger, créez un avoir (menu ⋯).'}</div></div>` : ''}
  <div id="qs"></div>
  <div class="gammes" id="gammes" hidden></div>
+ ${emise ? '' : `<div class="fmtbar" role="toolbar" aria-label="Mise en forme du texte">
+  <button class="fcible" id="fcible" title="Texte mis en forme : cliquez dans la feuille pour en choisir un, ici pour revenir à tout le document">Tout le document</button>
+  <select id="fpol" aria-label="Police"><option value="">Police</option>${POLICES.map(p => `<option style="font-family:'${p}'">${p}</option>`).join('')}</select>
+  <select id="ftai" aria-label="Taille du texte"><option value="">Taille</option>${[8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48].map(t => `<option>${t}</option>`).join('')}</select>
+  <button data-fm="plus" title="Agrandir le texte" aria-label="Agrandir le texte">A<sup>+</sup></button><button data-fm="moins" title="Réduire le texte" aria-label="Réduire le texte">A<sup>−</sup></button>
+  <span class="fsep"></span>
+  <button data-fm="b" title="Gras (Ctrl B)" aria-label="Gras"><b>G</b></button><button data-fm="i" title="Italique (Ctrl I)" aria-label="Italique"><i>I</i></button><button data-fm="u" title="Souligné (Ctrl U)" aria-label="Souligné"><u>S</u></button>
+  <button data-fm="s" title="Barré" aria-label="Barré"><s>ab</s></button><button data-fm="m" title="Tout en majuscules" aria-label="Tout en majuscules">AB</button>
+  <span class="fsep"></span>
+  <button data-fm="c" class="fcoul" title="Couleur du texte" aria-label="Couleur du texte" aria-haspopup="true"><b>A</b><i id="fcbar"></i></button>
+  <button data-fm="fd" class="fcoul" title="Couleur de fond de la case" aria-label="Couleur de fond de la case" aria-haspopup="true">${FOND_IC}<i id="ffbar"></i></button>
+  <span class="fsep"></span>
+  ${['left', 'center', 'right', 'justify'].map(a => `<button data-fa="${a}" title="${{ left: 'Aligner à gauche', center: 'Centrer', right: 'Aligner à droite', justify: 'Justifier' }[a]}" aria-label="${{ left: 'Aligner à gauche', center: 'Centrer', right: 'Aligner à droite', justify: 'Justifier' }[a]}">${alignIc(a)}</button>`).join('')}
+  <span class="fsep"></span>
+  <button data-fm="esp+" title="Plus d’espace au-dessus de ce texte : il descend, avec tout ce qui suit (ou Entrée au début du texte)" aria-label="Plus d’espace au-dessus"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 2h11M8 5v8.5M5 10.5l3 3 3-3"/></svg></button><button data-fm="esp-" title="Moins d’espace au-dessus de ce texte : il remonte (ou Retour arrière au début du texte)" aria-label="Moins d’espace au-dessus"><svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 2h11M8 13.5V5M5 8l3-3 3 3"/></svg></button>
+  <span class="fsep"></span>
+  <button data-fm="tous" class="ftous" title="Mettre cette mise en forme sur toutes les lignes (ou toutes les sections) du devis">Sur toutes les lignes</button>
+  <button data-fm="raz" title="Effacer la mise en forme" class="fraz">Effacer</button>
+ </div>`}
  <iframe id="pv" class="docsheet" title="${kindLabel(d)} : cliquez sur un texte pour le modifier"></iframe>
  ${isDevis ? `<section class="panel"><div class="ph"><h2>Photos et plans</h2><label class="btn">${icon('image', 16)}Ajouter<input type="file" id="dadd" accept="image/*" multiple hidden></label></div><div class="pb" id="dphs"><p class="muted">Chargement…</p></div></section>` : ''}
  ${isFac && !isAvoir ? `<section class="panel"><div class="ph"><h2>Règlements</h2><span class="amt">${eur(d.regle)} sur ${eur(d.total_ttc)}</span></div><div class="pb stack" style="gap:12px">
@@ -1876,6 +2011,7 @@ ${isMod ? `<a class="btn yellow" href="#/nouveau/${id}">${icon('mic')}Faire un d
   const save = () => { $('#saved').textContent = 'Modifié…'; drawGammes(); clearTimeout(timer); timer = setTimeout(saveNow, 700); clearTimeout(htimer); htimer = setTimeout(garder, 600); if ($('#undo')) $('#undo').disabled = false; };
   async function saveNow() {
     clearTimeout(timer);
+    if (verrou) return;
     try {
       const nd = await api('documents/' + id, 'PUT', emise ? { template_id: d.template_id }
         : { data: d.data, date: d.date, echeance: d.echeance, template_id: d.template_id, nom: d.nom, client_id: d.client_id, ...(isDevis && { numero: d.numero }) });
@@ -1883,7 +2019,43 @@ ${isMod ? `<a class="btn yellow" href="#/nouveau/${id}">${icon('mic')}Faire un d
       if ($('#saved')) { $('#saved').textContent = 'Enregistré'; $('#subttc').textContent = eur(nd.total_ttc); } // la page a pu être quittée entre-temps
     } catch (e) { if ($('#saved')) $('#saved').textContent = e.message; else toast(e.message, 'crit'); }
   }
-  if (!emise) docOuvert = { id, saveNow };
+  // « Parler à Kadra » modifie ce document : les lignes s'écrivent en direct sur la feuille, sans recharger la page ; Ctrl Z remet l'avant.
+  async function iaModif(texte) {
+    await saveNow(); garder();
+    const avant = etat(), anciennes = L().slice();
+    pv.style.pointerEvents = 'none'; $('#saved').textContent = 'Kadra écrit…';
+    const ligneDe = l => ({ type: 'ligne', designation: '', description: '', qte: 1, unite: '', pu: 0, tva: tvaDoc() ?? S.tva_defaut, ...l });
+    try {
+      const r = await fetch('/api/ai/devis', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ transcript: texte, doc_id: id, live: true, brut: true }) });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
+      const rd = r.body.pipeThrough(new TextDecoderStream()).getReader();
+      let reste = '', fin = false;
+      while (!fin) {
+        const { value, done } = await rd.read();
+        if (done) throw new Error('La rédaction a été interrompue : réessayez.');
+        const ls = (reste + value).split('\n'); reste = ls.pop();
+        for (const l of ls.filter(Boolean)) {
+          const m = JSON.parse(l);
+          if (m.error) throw new Error(m.error);
+          // lignes déjà réécrites, puis les anciennes en attendant : la feuille ne se vide pas pendant que Kadra écrit
+          if (m.p?.lignes?.length && pv.isConnected) { d.data.lignes = [...m.p.lignes.map(ligneDe), ...anciennes.slice(m.p.lignes.length)]; zones(['lignes', 'totaux']); }
+          if (m.id) fin = true;
+        }
+      }
+      if (!pv.isConnected) return; // page quittée : le devis est quand même enregistré
+      const nd = await api('documents/' + id);
+      Object.assign(d, { data: nd.data, client_id: nd.client_id, total_ttc: nd.total_ttc });
+      if (G()) G()[d.data.gamme].lignes = d.data.lignes; // la gamme affichée prend les nouvelles lignes
+      for (const el of D().querySelectorAll('[data-f]')) el.innerText = getP(d, el.dataset.f) ?? '';
+      zones(['lignes', 'totaux', 'mentions']); drawQs(); drawGammes(); montrerTva(); garder();
+      $('#saved').textContent = 'Enregistré'; $('#subttc').textContent = eur(nd.total_ttc);
+      toast('C’est modifié. Ctrl Z ou ↶ pour revenir en arrière.');
+    } catch (e) {
+      if (pv.isConnected) { Object.assign(d, JSON.parse(avant)); render(); $('#saved').textContent = 'Enregistré'; }
+      throw e;
+    } finally { pv.style.pointerEvents = ''; }
+  }
+  if (!emise) docOuvert = { id, saveNow, ia: iaModif };
   $$('[data-st]').forEach(b => {
     b.onclick = async () => {
       if (b.dataset.st === d.statut) return;
@@ -1894,8 +2066,15 @@ ${isMod ? `<a class="btn yellow" href="#/nouveau/${id}">${icon('mic')}Faire un d
 
   // ----- Le document lui-même, modifiable en place (même rendu que le PDF) -----
   const pv = $('#pv'), L = () => d.data.lignes, NUM = ['qte', 'pu', 'tva'];
+  const pp = document.createElement('iframe'); // la même feuille telle qu'imprimée, hors écran : sert à trouver les coupures de page
+  pp.setAttribute('aria-hidden', 'true'); pp.tabIndex = -1; pp.style.cssText = 'position:fixed;left:-4000px;top:0;width:1000px;height:600px;border:0;visibility:hidden';
+  pv.after(pp);
   // Un seul taux de TVA pour tout le document (choisi dans Options) ; null = plusieurs taux
   const tvaDoc = () => { const t = new Set(L().filter(l => l.type !== 'section').map(l => +l.tva)); return t.size === 1 ? [...t][0] : null; };
+  const montrerTva = () => { // pas pendant que l'artisan tape dedans
+    const td = $('#tvadoc'); if (!td || td === document.activeElement) return;
+    const t = tvaDoc(); td.value = t == null ? '' : String(t).replace('.', ','); td.placeholder = t == null ? 'Plusieurs' : '';
+  };
   const tplOf = () => tpls.find(t => t.id === d.template_id) || tpls.find(t => t.id === S.template_id) || tpls[0];
   const txt = el => el.innerText.replace(/\n$/, '');
   const toNum = s => +String(s).replace(/[\s€%]/g, '').replace(',', '.') || 0;
@@ -1904,10 +2083,21 @@ ${isMod ? `<a class="btn yellow" href="#/nouveau/${id}">${icon('mic')}Faire un d
   const D = () => pv.contentDocument;
   const zones = (names, focus) => {
     const ctx = docContext(d, S, { ...opts, edit: true, tpl: tplOf().html });
-    for (const z of names) { const el = D().querySelector(`[data-zone="${z}"]`); if (el) el.outerHTML = ctx[z]; }
+    for (const z of names) { const el = D().querySelector(`[data-zone="${z}"]`); if (el) el.outerHTML = avecTextes(ctx[z], d.data.textes, true, d.data.fmt); }
+    libres();
     if (focus) D().querySelector(focus)?.focus();
-    if ($('#tvadoc')) $('#tvadoc').value = tvaDoc() ?? '';
+    montrerTva();
     suivre();
+  };
+  // Tout autre texte de la feuille (mise en page, coordonnées, mentions, titres de colonnes…) se réécrit sur place, pour ce document :
+  // data.textes[texte d'origine] = nouveau texte (vide = retiré, l'origine reste en grisé barré pour le remettre). Pas les montants ni les nombres, calculés par Kadra.
+  const SAUF = '.ed,[data-t],input,select,option,button,textarea,style,script,title,.kd-fixe,[data-dt],[data-tht],[data-act],.ed-tools,.ed-add,.ed-al,.kd-sug,.kd-gap,.kd-saut';
+  const libres = () => {
+    const doc = D(), w = doc?.body && doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT), n = [];
+    if (!w) return;
+    while (w.nextNode()) { const t = w.currentNode, k = cleTexte(t.data); if (k && !/^[-−+]?[\d\s.,%€]*$/.test(k) && !t.parentElement.closest(SAUF)) n.push(t); }
+    for (const t of n) { const s = doc.createElement('span'); s.dataset.t = cleTexte(t.data); t.replaceWith(s); s.append(t); }
+    for (const s of doc.querySelectorAll('span[data-t]:not(.ed)')) { s.className = 'ed ed-txt'; s.contentEditable = 'plaintext-only'; s.dataset.ph = s.dataset.t; s.title = 'Cliquez pour modifier ce texte (sur ce document)'; }
   };
   // Retouches (colonnes alignées, logo/cachet déplacés) : pour tous les documents de cette mise en page, gardées dans les paramètres de l'entreprise
   const R = () => ((S.retouches ||= {})[d.template_id ?? S.template_id] ||= {});
@@ -1916,18 +2106,250 @@ ${isMod ? `<a class="btn yellow" href="#/nouveau/${id}">${icon('mic')}Faire un d
   // totaux écrits ailleurs par le modèle ({{doc.total_ht}}, {{doc.total_ttc}}) et total HT tapé (lignes sans prix) : remis à jour sans redessiner
   const suivre = () => {
     const t = totaux(d.data, S.franchise_tva), doc = D();
-    for (const e of doc.querySelectorAll('[data-dt]')) e.textContent = eur(e.dataset.dt === 'ttc' ? t.ttc : t.ht);
+    for (const e of doc.querySelectorAll('[data-dt]')) e.textContent = eur(e.dataset.dt === 'ttc' && !d.data.ht_seul ? t.ttc : t.ht);
     for (const e of doc.querySelectorAll('[data-tht]')) if (e !== doc.activeElement) e.textContent = t.brut.toLocaleString('fr-FR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   };
+  // Mise en forme façon Word : sur la zone de texte cliquée en dernier (cible), sinon police de tout le document (data.fmt['*'])
+  let cible = null, edActif = null; // cible : { f: chemin } ou { i: ligne, k: champ } ; edActif : le texte cliqué (un même texte peut être à 2 endroits)
+  // Case (cellule, cadre, paragraphe du modèle, repère data-kc) autour du clic, comme une cellule de Word : son fond, son alignement, sa taille (data.fmt['k:repère']).
+  // Case prise seule (clic à côté du texte, ou bord glissé) : police, taille, gras, couleur valent pour tout le texte de la case.
+  let caseK = null;
+  const caseEl = () => (caseK != null && D()?.querySelector(`[data-kc="${CSS.escape(caseK)}"]`)) || null;
+  const caseDe = el => (!el || el.closest('table.lignes > tbody, .noprint, .kd-sug') ? null : el.closest('[data-kc]')?.dataset.kc ?? null); // lignes du tableau : leur propre mise en forme
+  const fmtCase = creer => (creer ? ((d.data.fmt ||= {})['k:' + caseK] ||= {}) : d.data.fmt?.['k:' + caseK]);
+  // fond et alignement (boite) : sur la case, sauf pour un champ d'une ligne du tableau ; le reste sur le texte cliqué, sinon sur la case
+  const ou = boite => (caseEl() && (!cible || (boite && !('i' in cible))) ? 'case' : cible ? 'texte' : 'doc');
+  const cibleEl = () => (cible ? D()?.querySelector(selC(cible)) : caseEl()) || null;
+  const majCss = () => { const doc = D(); doc.getElementById('kd-police')?.remove(); doc.head.insertAdjacentHTML('beforeend', policeDoc(d)); };
+  // cible { t: texte d'origine } = texte de la mise en page (ed-txt), mis en forme dans data.fmt['t:' + texte]
+  const selC = c => (c.f ? `.ed[data-f="${c.f}"]` : c.t != null ? `.ed-txt[data-t="${CSS.escape(c.t)}"]` : `.ed[data-i="${c.i}"][data-k="${c.k}"]`);
+  const fmtDe = (c, creer) => {
+    const p = c.f || (c.t != null ? 't:' + c.t : null);
+    if (p) return creer ? ((d.data.fmt ||= {})[p] ||= {}) : d.data.fmt?.[p];
+    const l = L()[c.i];
+    return !l ? null : creer ? ((l.fmt ||= {})[c.k] ||= {}) : l.fmt?.[c.k];
+  };
+  const ranger = o => { if (o) for (const k in o) if (!Object.keys(o[k]).length) delete o[k]; return o && Object.keys(o).length ? o : undefined; }; // zones sans mise en forme retirées
+  const NOMS = { designation: 'Désignation', description: 'Détail', qte: 'Quantité', unite: 'Unité', pu: 'Prix unitaire', montant: 'Montant' };
+  const hex = rgb => '#' + (rgb.match(/\d+/g) || [0, 0, 0]).slice(0, 3).map(x => (+x).toString(16).padStart(2, '0')).join('');
+  const montrerFmt = () => {
+    if (!$('#fcible')) return;
+    const el = cible && D()?.querySelector(selC(cible));
+    if (!el) cible = null;
+    const ce = caseEl(); if (!ce) caseK = null;
+    D()?.querySelectorAll('.kd-csel').forEach(x => x.classList.remove('kd-csel')); ce?.classList.add('kd-csel');
+    const tg = el || ce, cs = tg && getComputedStyle(tg), f = (ou() === 'case' ? fmtCase() : cible ? fmtDe(cible) : d.data.fmt?.['*']) || {};
+    const fb = (ou(true) === 'case' ? fmtCase() : cible ? fmtDe(cible) : null) || {}; // fond et alignement : ceux de la case
+    $('#fcible').textContent = !tg ? 'Tout le document' : !el ? 'Case sélectionnée' : cible.t != null ? `« ${cible.t.length > 28 ? cible.t.slice(0, 26) + '…' : cible.t} »` : cible.f ? (el.dataset.ph || '').replace(/\s*\(.*$/, '') : L()[cible.i]?.type === 'section' ? 'Titre de section' : NOMS[cible.k] || cible.k;
+    $('#fcible').classList.toggle('on', !!tg);
+    $('#fpol').value = f.f || '';
+    const t = $('#ftai'), px = tg ? String(Math.round(parseFloat(cs.fontSize))) : '';
+    if (px && ![...t.options].some(o => o.value === px)) t.add(new Option(px, px));
+    t.value = px;
+    $('#fcbar').style.background = tg ? hex(cs.color) : 'transparent';
+    $('#ffbar').style.background = fb.fd || 'transparent';
+    $$('.fmtbar [data-fm]:not([data-fm=raz]), .fmtbar [data-fa], #ftai').forEach(b => { b.disabled = b.dataset.fm?.startsWith('esp') ? !el : !tg; });
+    // hors tableau, l'alignement ne touche que la case du texte : grisé s'il la partage (« Objet : … » + adresse du chantier), sinon les voisins bougeraient aussi
+    const horsOutils = b => [...b.querySelectorAll('.ed-al,.ed-tools,.ed-add,button')].reduce((s, x) => s.replace(x.textContent, ''), b.textContent); // ⇤ ↔ ⇥ des titres de colonne ne comptent pas
+    const seul = !el || 'i' in cible || ou(true) === 'case' || (b => !!b && b.querySelectorAll('.ed,input,select').length === 1 && !horsOutils(b).replace(el.textContent, '').trim())(el.parentElement.closest('div,p,td,th,li,h1,h2,h3,h4'));
+    $$('.fmtbar [data-fa]').forEach(b => { b.disabled ||= !seul; b.title = seul ? b.getAttribute('aria-label') : 'Ce texte partage sa case avec d’autres : alignez-le dans Mise en page'; });
+    $('.ftous').hidden = !el || !('i' in cible);
+    if (el) $('.ftous').textContent = L()[cible.i]?.type === 'section' ? 'Sur toutes les sections' : 'Sur toutes les lignes';
+    const etats = tg ? { b: +cs.fontWeight >= 600, i: cs.fontStyle === 'italic', u: cs.textDecorationLine.includes('underline'), s: cs.textDecorationLine.includes('line-through'), m: cs.textTransform === 'uppercase' } : {};
+    for (const k of ['b', 'i', 'u', 's', 'm']) $(`.fmtbar [data-fm=${k}]`).classList.toggle('on', !!etats[k]);
+    $$('.fmtbar [data-fa]').forEach(b => b.classList.toggle('on', !!tg && fb.a === b.dataset.fa));
+  };
+  // ligne : la feuille redessine le tableau (fond et alignement sont sur la case) ; autre champ : son style est changé sur place
+  const montrerZone = () => {
+    // le curseur revient dans le texte, comme dans Word ; le champ quitté d'abord (sa sortie redessine déjà les lignes : pas deux fois en même temps)
+    if (cible && 'i' in cible) { D().activeElement?.blur?.(); return zones(['lignes'], selC(cible)); }
+    const doc = D();
+    doc.getElementById('kd-police')?.remove(); doc.head.insertAdjacentHTML('beforeend', policeDoc(d));
+    if (cible) { const f = fmtDe(cible), css = fmtCss(f); doc.querySelectorAll(selC(cible)).forEach(e => { e.style.cssText = css; if (f?.a) e.dataset.al = f.a; else delete e.dataset.al; }); } // data-al : la case qui contient le texte s'aligne
+  };
+  const appliquerFmt = (change, boite) => {
+    const o = ou(boite);
+    change(o === 'case' ? fmtCase(true) : o === 'texte' ? fmtDe(cible, true) : ((d.data.fmt ||= {})['*'] ||= {}));
+    d.data.fmt = ranger(d.data.fmt); for (const l of L()) l.fmt = ranger(l.fmt);
+    if (o === 'case') majCss(); else montrerZone();
+    montrerFmt(); save();
+  };
+  const basculer = k => {
+    const el = cibleEl();
+    if (!el) return toast('Cliquez d’abord dans un texte du document');
+    const cs = getComputedStyle(el), on = { b: +cs.fontWeight >= 600, i: cs.fontStyle === 'italic', u: cs.textDecorationLine.includes('underline'), s: cs.textDecorationLine.includes('line-through'), m: cs.textTransform === 'uppercase' }[k];
+    appliquerFmt(f => { f[k] = !on; });
+  };
+  // Espace au-dessus, comme des lignes vides dans Word (une ligne de texte par appui) : ligne du tableau (l.espace) ; tableau, totaux, signature
+  // (data.espaces, peut aller sous 0 pour retirer l'espace du modèle) ; sinon le texte lui-même (fmt.e). Faux = rien à changer.
+  const espacer = (el, sens) => {
+    const c = el.dataset.f ? { f: el.dataset.f } : el.classList.contains('ed-txt') ? { t: el.dataset.t } : el.dataset.k ? { i: +el.dataset.i, k: el.dataset.k } : null;
+    if (!c) return false;
+    const pas = Math.round(parseFloat(getComputedStyle(el).lineHeight) || 17), z = !('i' in c) && el.closest('[data-zone]')?.dataset.zone;
+    const bloc = ['lignes', 'totaux', 'signature'].includes(z) && z, ligne = 'i' in c && L()[c.i];
+    const [v0, min] = ligne ? [+ligne.espace || 0, 0] : bloc ? [+d.data.espaces?.[bloc] || 0, -300] : [+fmtDe(c)?.e || 0, 0];
+    const v = Math.max(min, Math.min(400, v0 + sens * pas));
+    if (v === v0) return false;
+    if (ligne) { if (v) ligne.espace = v; else delete ligne.espace; }
+    else if (bloc) { const E = (d.data.espaces ||= {}); if (v) E[bloc] = v; else delete E[bloc]; if (!Object.keys(E).length) delete d.data.espaces; }
+    else { const f = fmtDe(c, true); if (v) f.e = v; else delete f.e; d.data.fmt = ranger(d.data.fmt); }
+    cible = c; save();
+    if (ligne || bloc) { D().activeElement?.blur?.(); zones([bloc || 'lignes'], ligne ? selC(c) : `[data-zone="${bloc}"] ${selC(c)}`); } else montrerZone(); // redessiné, curseur remis au début du texte
+    return true;
+  };
+  // Palette (texte ou fond) : couleurs de base, puis « Déjà utilisées » (dont celles déjà mises dans ce document)
+  const palette = (btn, k) => ouvrirPalette(btn, k, { couleur: S.couleur, aucun: k === 'c' ? 'Couleur d’origine' : 'Sans fond',
+    utilisees: [...JSON.stringify(d.data).matchAll(/"(?:c|fd)":"(#[0-9a-fA-F]{6})"/g)].map(m => m[1]),
+    choisir: v => appliquerFmt(f => { if (v) f[k] = v; else delete f[k]; }, k === 'fd') });
+  // « Sur toutes les lignes » : la mise en forme du champ choisi recopiée sur ce même champ de toutes les lignes (ou de toutes les sections)
+  const partout = () => {
+    const src = fmtDe(cible), sec = L()[cible.i]?.type === 'section', ls = L().filter(l => (l.type === 'section') === sec);
+    for (const l of ls) { if (src) (l.fmt ||= {})[cible.k] = structuredClone(src); else if (l.fmt) delete l.fmt[cible.k]; l.fmt = ranger(l.fmt); }
+    montrerZone(); montrerFmt(); save();
+    toast(`Mise en forme mise sur ${ls.length} ${sec ? 'sections' : 'lignes'}`);
+  };
+  if ($('#fcible')) {
+    $('#fcible').onclick = () => { cible = null; caseK = null; montrerFmt(); };
+    $('#fpol').onchange = e => appliquerFmt(f => { if (e.target.value) f.f = e.target.value; else delete f.f; });
+    $('#ftai').onchange = e => appliquerFmt(f => { if (e.target.value) f.t = +e.target.value; else delete f.t; });
+    $('.fmtbar').addEventListener('click', e => {
+      const b = e.target.closest('[data-fm],[data-fa]'), a = b?.dataset.fm, al = b?.dataset.fa, el = cibleEl();
+      if (!b || b.disabled) return;
+      if (['b', 'i', 'u', 's', 'm'].includes(a)) basculer(a);
+      if (a === 'c' || a === 'fd') palette(b, a);
+      if (al) appliquerFmt(f => { if (f.a === al) delete f.a; else f.a = al; }, true); // recliquer = alignement d'origine
+      if ((a === 'plus' || a === 'moins') && el) appliquerFmt(f => { f.t = Math.min(96, Math.max(6, Math.round(parseFloat(getComputedStyle(el).fontSize)) + (a === 'plus' ? 1 : -1))); });
+      if ((a === 'esp+' || a === 'esp-') && cible && el && !espacer(edActif?.isConnected && edActif.matches(selC(cible)) ? edActif : el, a === 'esp+' ? 1 : -1)) toast(a === 'esp-' ? 'Plus d’espace à retirer au-dessus de ce texte' : 'Espace le plus grand atteint');
+      if (a === 'tous') partout();
+      if (a === 'raz') { if (cible && caseK != null && d.data.fmt) delete d.data.fmt['k:' + caseK]; appliquerFmt(f => { for (const k in f) delete f[k]; }); } // le texte et sa case
+    });
+  }
   pv.onload = () => {
-    const doc = D(), fit = () => { pv.style.height = Math.ceil(doc.body.getBoundingClientRect().height) + 'px'; } // la feuille, pas la fenêtre (sinon la hauteur ne redescend jamais);
+    const doc = D(), fit =() => { pv.style.height = Math.ceil(doc.body.getBoundingClientRect().height) + 'px'; } // la feuille, pas la fenêtre (sinon la hauteur ne redescend jamais);
     // téléphone : marges réduites, puis la feuille A4 est rétrécie pour tenir dans la largeur (le texte reste modifiable)
-    if (pv.clientWidth < 700) { doc.body.style.padding = '8px 0 24px'; const pg = doc.querySelector('.page'); if (pg) pg.style.cssText += ';padding:18px 14px!important;min-height:0'; }
+    const pg = doc.querySelector('.page'), large = pg && pv.clientWidth >= 700;
+    if (pg && !large) { doc.body.style.padding = '8px 0 24px'; pg.style.cssText += ';padding:18px 14px!important;min-height:0'; }
+    if (large) enA4(pg); // ordinateur : vraie largeur A4 et marges du PDF, le texte revient à la ligne comme au PDF
     const z = pv.clientWidth / doc.documentElement.scrollWidth;
     if (z < 1) doc.documentElement.style.zoom = z;
-    new pv.contentWindow.ResizeObserver(fit).observe(doc.body); fit();
+    // Pages séparées comme dans Word : la feuille telle qu'imprimée (renderDoc, comme le PDF) est mise en page hors écran, en A4 ; chaque début
+    // de page y est repéré puis reporté ici (même ligne du tableau, même bloc insécable, sinon à la proportion). Là, une cale : blanc du bas de
+    // la page, bande grise « Page 2 sur 3 », marge du haut de la suivante (+ titres des colonnes répétés comme au PDF). Rien n'est enregistré.
+    let prevu = 0, tour = 0;
+    const HORS = '.kd-saut,.kd-gap,.ed-add,.ed-tools,.ed-al,.kd-sug';
+    const blocDe = x => { // élément devant lequel poser la cale : un vrai bloc, pas dans une ligne de texte, un tableau, ni une rangée flex/grid
+      while (x.parentElement && x.parentElement !== pg && (getComputedStyle(x).display.startsWith('inline') || /^(TD|TH|TR|TBODY|THEAD|TFOOT|CAPTION)$/.test(x.tagName) || /flex|grid/.test(getComputedStyle(x.parentElement).display))) x = x.parentElement;
+      return x;
+    };
+    const sauts = () => {
+      if (!pg?.isConnected) return;
+      const t = ++tour;
+      pp.onload = async () => {
+        await pp.contentDocument.fonts.ready;
+        if (t !== tour || !pg.isConnected) return;
+        const pq = enA4(pp.contentDocument.querySelector('.page')); if (!pq) return;
+        doc.querySelectorAll('.kd-gap,.kd-saut').forEach(x => x.remove()); // mesures sans les anciennes cales, remises plus bas
+        const ys = debutsDePage(pq), k = +doc.documentElement.style.zoom || 1, P = pg.getBoundingClientRect(), B = doc.body.getBoundingClientRect();
+        // repères des deux feuilles : haut du contenu, tableau des lignes (début, fin, lignes), blocs insécables après le tableau, fin du contenu
+        const reperes = (p, ed) => {
+          const r = p.getBoundingClientRect(), top0 = r.top + parseFloat(getComputedStyle(p).paddingTop) * (ed ? k : 1), tb = p.querySelector('table.lignes');
+          const rows = tb ? [...tb.querySelectorAll(':scope > tbody > tr')].filter(tr => { const l = ed && L()[tr.querySelector('[data-i]')?.dataset.i]; return !(l && l.type !== 'section' && ligneVide(l)); }) : [];
+          const y = e => e.getBoundingClientRect().top - top0, fin = Math.max(0, ...[...p.querySelectorAll('*')].filter(e => !e.closest(HORS)).map(e => e.getBoundingClientRect().bottom - top0));
+          const av = [...p.querySelectorAll('*')].filter(x => !x.closest('table.lignes') && !x.closest(HORS) && /avoid/.test(getComputedStyle(x).breakInside)); // totaux, signature, formulaire…
+          return { top0, a: tb ? y(tb) : fin, b: tb ? tb.getBoundingClientRect().bottom - top0 : fin, rows, ry: rows.map(y), av, ay: av.map(y), fin, y };
+        };
+        const h = reperes(pq), e = reperes(pg, true);
+        const ouvre = ys.map(y => { // élément de la feuille qui ouvre chaque page suivante
+          const j = h.ry.findIndex(r => r >= y - 1);
+          if (y >= h.a && y < h.b && j >= 0 && e.rows[j]) return { el: e.rows[j], tr: true };
+          const v = h.ay.findIndex(a => Math.abs(a - y) < 2);
+          if (y >= h.b && v >= 0 && h.av.length === e.av.length) return { el: blocDe(e.av[v]) };
+          const ye = y < h.a ? (h.a ? y * e.a / h.a : y) : e.b + (y - h.b) * (e.fin - e.b) / Math.max(1, h.fin - h.b);
+          const x = [...pg.querySelectorAll('*')].find(x => !x.closest('table.lignes,' + HORS) && !x.children.length && e.y(x) >= ye - 1);
+          return x && { el: blocDe(x) }; // ponytail: rien trouvé (en-tête plus long qu'une page) = pas d'espace pour cette page
+        });
+        const n = ys.length + 1, MM = 96 / 25.4, cs = getComputedStyle(pg), pt = parseFloat(cs.paddingTop), pb = parseFloat(cs.paddingBottom);
+        const Hc = 297 * MM - pt - pb, GAP = 26, mb = large ? pb : 14, mh = large ? pt : 14; // téléphone : feuille non A4, pas de blanc de fin de page
+        let debut = e.top0; const bandes = [];
+        ouvre.forEach((o, i) => {
+          if (!o) return;
+          const reste = large ? Math.max(0, Hc - (o.el.getBoundingClientRect().top - debut) / k) : 0, haut = reste + mb + GAP + mh;
+          let g;
+          if (o.tr) {
+            g = doc.createElement('tr');
+            g.innerHTML = `<td colspan="99" style="padding:0!important;border:0!important;background:transparent!important"><div style="height:${haut}px"></div></td>`;
+            o.el.before(g);
+            const th = o.el.closest('table').querySelector(':scope > thead > tr'); // titres des colonnes répétés en haut de la page, comme au PDF
+            if (th) { const c = th.cloneNode(true); c.querySelectorAll('.ed-al,button').forEach(x => x.remove()); c.querySelectorAll('.ed').forEach(x => x.replaceWith(...x.childNodes)); c.classList.add('kd-gap'); c.inert = true; o.el.before(c); }
+          } else { g = doc.createElement('div'); g.style.height = haut + 'px'; o.el.before(g); }
+          g.classList.add('kd-gap'); g.inert = true;
+          const r = g.getBoundingClientRect();
+          bandes.push([(r.top - B.top) / k, haut, reste + mb, i + 2]);
+          debut = r.bottom;
+        });
+        if (large) pg.style.minHeight = (debut - P.top) / k + Hc + pb + 'px'; // la dernière page va jusqu'en bas, comme une feuille
+        const pose = (y, p, cl, hh = 0, bord = 10) => doc.body.insertAdjacentHTML('beforeend', `<div class="kd-saut ${cl}" data-p="${p}" style="top:${y}px;left:${(P.left - B.left) / k - bord}px;width:${P.width / k + 2 * bord}px;height:${hh}px;--kz:${1 / k}"></div>`); // étiquette à taille normale même sur la feuille rétrécie
+        pose((P.top - B.top) / k, n > 1 ? `Page 1 sur ${n}` : '1 page', 'kd-p1');
+        for (const [y, hh, bas, p] of bandes) { pose(y, '', 'kd-blanc', hh, 0); pose(y + bas, `Page ${p} sur ${n}`, 'kd-bande', GAP); } // blanc : cache les traits du tableau dans les marges
+      };
+      pp.srcdoc = renderDoc(d, S, tplOf().html, opts).replace(/<\/head>/i, '<style>.noprint{display:none!important}</style></head>');
+    };
+    const plan = () => { clearTimeout(prevu); prevu = setTimeout(sauts, 250); };
+    new pv.contentWindow.ResizeObserver(() => { fit(); plan(); }).observe(doc.body); fit(); plan();
+    const nous = x => x.classList?.contains('kd-saut') || x.classList?.contains('kd-gap'); // nos propres cales et bandes ne relancent pas le calcul
+    new pv.contentWindow.MutationObserver(ms => { if (ms.some(m => !(m.type === 'attributes' && (m.target === pg || nous(m.target))) && !m.target.closest?.('.kd-saut,.kd-gap') && !(m.type === 'childList' && [...m.addedNodes, ...m.removedNodes].every(nous)))) plan(); })
+      .observe(doc.documentElement, { subtree: true, childList: true, characterData: true, attributes: true });
     if (emise) return;
+    libres();
+    let bord = null, redim = false; // bord de case sous la souris ; redim : un bord vient d'être glissé (le clic qui suit ne compte pas)
+    doc.addEventListener('click', e => { // clic dans une case, à côté du texte : la case entière est prise, comme une cellule de Word
+      if (redim || e.target.closest?.('.ed,input,select,button,[data-act],a,img')) return;
+      const k = caseDe(e.target);
+      if (k == null) { // ligne du tableau : le texte de la case est pris
+        const eds = e.target.closest?.('td,th,div,p,li,h1,h2,h3,h4')?.querySelectorAll('.ed') || [];
+        if (eds.length === 1) { eds[0].focus(); const s = doc.getSelection(); s.selectAllChildren(eds[0]); s.collapseToEnd(); }
+        return;
+      }
+      doc.activeElement?.blur?.(); cible = null; caseK = k; montrerFmt();
+    });
+    // Agrandir ou rétrécir une case comme dans Word : glisser son bord droit (largeur) ou son bord du bas (hauteur) ; double-clic sur le bord = taille d'origine
+    const bordDe = e => {
+      for (let c = e.target.closest?.('[data-kc]'); c && c !== pg && !c.closest('.noprint'); c = c.parentElement?.closest('[data-kc]')) {
+        const r = c.getBoundingClientRect();
+        if (e.clientX >= r.right - 6 && e.clientX <= r.right + 1) return { c, m: 'w' };
+        if (e.clientY >= r.bottom - 5 && e.clientY <= r.bottom + 1) return { c, m: 'h' };
+      }
+      return null;
+    };
+    doc.addEventListener('pointermove', e => { if (redim || e.buttons) return; bord = bordDe(e); doc.documentElement.style.cursor = bord ? (bord.m === 'w' ? 'col-resize' : 'row-resize') : ''; });
+    doc.addEventListener('pointerdown', e => {
+      if (!bord || e.button) return;
+      e.preventDefault(); e.stopImmediatePropagation();
+      const { c, m } = bord, k = c.dataset.kc, r = c.getBoundingClientRect(), sc = c.offsetWidth / (r.width || 1), w0 = c.offsetWidth, h0 = c.offsetHeight, avant = c.style.cssText;
+      const P = (c.matches('td,th') ? c.closest('table') : c.parentElement)?.clientWidth || 1, x0 = e.clientX, y0 = e.clientY; // largeur en % du tableau (cellule) ou du cadre
+      const val = ev => (m === 'w' ? Math.max(2, Math.min(100, Math.round((w0 + (ev.clientX - x0) * sc) / P * 1000) / 10)) : Math.max(4, Math.min(1200, Math.round(h0 + (ev.clientY - y0) * sc))));
+      const prop = m === 'w' ? 'width' : c.matches('td,th') ? 'height' : 'min-height';
+      redim = true;
+      const move = ev => { c.style.setProperty(prop, val(ev) + (m === 'w' ? '%' : 'px'), 'important'); if (m === 'w') { c.style.setProperty('max-width', 'none', 'important'); c.style.setProperty('flex', '0 0 auto', 'important'); } };
+      const fin = ev => {
+        doc.removeEventListener('pointermove', move); doc.removeEventListener('pointerup', fin);
+        c.style.cssText = avant; doc.activeElement?.blur?.(); cible = null; caseK = k;
+        if (Math.abs(ev.clientX - x0) + Math.abs(ev.clientY - y0) > 2) { fmtCase(true)[m] = val(ev); save(); }
+        majCss(); montrerFmt(); setTimeout(() => { redim = false; });
+      };
+      doc.addEventListener('pointermove', move); doc.addEventListener('pointerup', fin);
+    }, true);
+    doc.addEventListener('dblclick', e => {
+      const b = bordDe(e), f = b && d.data.fmt?.['k:' + b.c.dataset.kc];
+      if (f?.[b.m] == null) return;
+      delete f[b.m]; d.data.fmt = ranger(d.data.fmt); majCss(); montrerFmt(); save();
+    });
     doc.addEventListener('keydown', raccourci);
+    doc.addEventListener('focusin', e => {
+      const el = e.target;
+      if (el.matches?.('input.ed-date') && caseDe(el) != null) { cible = null; caseK = caseDe(el); montrerFmt(); } // date : sa case est prise
+      if (!el.classList?.contains('ed')) return; edActif = el; caseK = caseDe(el); cible = el.dataset.f ? { f: el.dataset.f } : el.classList.contains('ed-txt') ? { t: el.dataset.t } : el.dataset.k ? { i: +el.dataset.i, k: el.dataset.k } : null; montrerFmt(); });
+    montrerFmt();
     // Logo et cachet : glisser pour les déplacer (pour toute la mise en page), double-clic pour les remettre en place.
     const IMG = 'img.logo, img.cachet, img.cachet-sign';
     doc.querySelectorAll(IMG).forEach(i => { i.title = 'Glissez pour déplacer · double-clic pour remettre en place'; });
@@ -1985,6 +2407,13 @@ ${isMod ? `<a class="btn yellow" href="#/nouveau/${id}">${icon('mic')}Faire un d
     doc.addEventListener('input', e => { if (e.target.dataset.k === 'designation' || e.target.dataset.f === 'data.client.nom') sugShow(e.target); });
     doc.addEventListener('input', e => {
       const el = e.target, v = el.isContentEditable ? txt(el) : el.value;
+      if (el.classList.contains('ed-txt')) { // texte de la mise en page réécrit (le même texte ailleurs sur la feuille suit)
+        const k = el.dataset.t, T = (d.data.textes ||= {}), nv = cleTexte(v);
+        if (nv === k) delete T[k]; else T[k] = nv;
+        if (!Object.keys(T).length) delete d.data.textes;
+        for (const o of D().querySelectorAll('.ed-txt')) if (o !== el && o.dataset.t === k) o.textContent = nv;
+        save(); return;
+      }
       if (el.dataset.f) { setP(d, el.dataset.f, v); save(); return; }
       // total HT tapé : la part des lignes sans prix = ce total − les lignes chiffrées
       if (el.dataset.tht) { // lignes encore à 0 : elles passent « sans prix » (cases vides), le total tapé les couvre
@@ -2034,6 +2463,14 @@ ${isMod ? `<a class="btn yellow" href="#/nouveau/${id}">${icon('mic')}Faire un d
         zones(['totaux', 'mentions'], next);
       }
     });
+    // Entrée au début d'un texte = une ligne d'espace au-dessus (il descend) ; Retour arrière au début = une de moins (il remonte), comme dans Word
+    doc.addEventListener('keydown', e => {
+      const el = e.target, s = doc.getSelection();
+      if (!['Enter', 'Backspace'].includes(e.key) || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || !el.classList?.contains('ed') || !s.rangeCount || !s.isCollapsed) return;
+      const r = doc.createRange(); r.selectNodeContents(el); r.setEnd(s.focusNode, s.focusOffset);
+      if (r.toString() !== '' || (e.key === 'Enter' && !txt(el))) return; // pas au début, ou texte vide : Entrée passe au champ suivant
+      if (espacer(el, e.key === 'Enter' ? 1 : -1) || e.key === 'Enter') { e.preventDefault(); e.stopImmediatePropagation(); }
+    }, true);
     doc.addEventListener('keydown', e => {
       const el = e.target;
       if (e.key === 'Escape') el.blur();
@@ -2056,11 +2493,13 @@ ${isMod ? `<a class="btn yellow" href="#/nouveau/${id}">${icon('mic')}Faire un d
         return toast(`« ${l.designation} » gardé dans le catalogue`);
       }
       if (a === 'del') L().splice(i, 1);
-      if (a === 'dup') L().splice(i + 1, 0, { ...L()[i] });
+      if (a === 'dup') L().splice(i + 1, 0, structuredClone(L()[i])); // copie complète : la mise en forme de la copie est à elle
       if (a === 'up' && i > 0) L().splice(i - 1, 0, ...L().splice(i, 1));
       if (a === 'down' && i < L().length - 1) L().splice(i + 1, 0, ...L().splice(i, 1));
       if (a === 'addL' || a === 'addS') {
-        L().push(a === 'addL' ? { type: 'ligne', designation: '', description: '', qte: 1, unite: 'u', pu: L().some(sansPrix) ? null : 0, tva: S.franchise_tva ? 0 : tvaDoc() ?? S.tva_defaut } : { type: 'section', designation: '' }); // prix global : la nouvelle ligne est aussi sans prix
+        const sec = a === 'addS', der = L().findLast(l => (l.type === 'section') === sec); // la nouvelle ligne garde la mise en forme de la précédente du même genre
+        L().push({ ...(sec ? { type: 'section', designation: '' } : { type: 'ligne', designation: '', description: '', qte: 1, unite: 'u', pu: L().some(sansPrix) ? null : 0, tva: S.franchise_tva ? 0 : tvaDoc() ?? S.tva_defaut }), // prix global : la nouvelle ligne est aussi sans prix
+          ...(der?.fmt && { fmt: structuredClone(der.fmt) }) });
         focus = `[data-i="${L().length - 1}"][data-k="designation"]`;
       }
       zones(['lignes', 'totaux', 'mentions'], focus); save();
@@ -2068,8 +2507,20 @@ ${isMod ? `<a class="btn yellow" href="#/nouveau/${id}">${icon('mic')}Faire un d
   };
   const td = $('#tvadoc');
   if (td) {
-    td.value = tvaDoc() ?? '';
-    td.onchange = () => { for (const ls of [L(), ...(G() || []).map(g => g.lignes)]) for (const l of ls) if (l.type !== 'section') l.tva = +td.value; zones(['lignes', 'totaux', 'mentions']); save(); };
+    montrerTva();
+    // liste ou taux tapé (« 8,5 ») : choisi dans la liste = tout de suite, tapé = à la sortie du champ ou Entrée
+    const appliquer = () => {
+      const v = td.value.trim().replace(',', '.'), n = Math.round(+v * 100) / 100;
+      if (v === '' || !(n >= 0 && n <= 100)) { if (v !== '') toast('Taux de TVA entre 0 et 100 %'); td.blur(); return montrerTva(); }
+      if (n === tvaDoc()) return;
+      for (const ls of [L(), ...(G() || []).map(g => g.lignes)]) for (const l of ls) if (l.type !== 'section') l.tva = n;
+      zones(['lignes', 'totaux', 'mentions']); save();
+    };
+    td.onfocus = () => { td.placeholder = td.value || 'Plusieurs'; td.value = ''; }; // champ vidé = toute la liste s'affiche
+    td.oninput = () => { if (TVAS.some(t => String(t).replace('.', ',') === td.value)) appliquer(); };
+    td.onchange = appliquer;
+    td.onkeydown = e => { if (e.key === 'Enter') td.blur(); };
+    td.onblur = () => setTimeout(montrerTva);
   }
   $$('[data-o]').forEach(el => { // dans le panneau Options, en tête de page
     el.value = getP(d, el.dataset.o) ?? '';
@@ -2163,7 +2614,7 @@ ${isMod ? `<a class="btn yellow" href="#/nouveau/${id}">${icon('mic')}Faire un d
     Object.assign(d, JSON.parse(hist[pos]));
     if (G()) d.data.lignes = G()[d.data.gamme].lignes; // même tableau que la gamme affichée
     $$('[data-o]').forEach(el => { el.value = getP(d, el.dataset.o) ?? ''; });
-    if (td) td.value = tvaDoc() ?? '';
+    montrerTva();
     drawQs(); render(); save();
   }
   function raccourci(e) {
@@ -2171,6 +2622,7 @@ ${isMod ? `<a class="btn yellow" href="#/nouveau/${id}">${icon('mic')}Faire un d
     if (!(e.ctrlKey || e.metaKey) || document.querySelector('dialog[open]')) return;
     const k = e.key.toLowerCase();
     if (k === 'z' || k === 'y') { e.preventDefault(); aller(k === 'y' || e.shiftKey ? 1 : -1); }
+    if ((k === 'b' || k === 'i' || k === 'u') && e.target.ownerDocument === D() && e.target.classList?.contains('ed')) { e.preventDefault(); basculer(k); } // Ctrl B / I / U dans la feuille
   }
   if (!emise) { addEventListener('keydown', raccourci); $('#undo').onclick = () => aller(-1); $('#redo').onclick = () => aller(1); }
   drawQs(); drawGammes(); render();
@@ -2528,14 +2980,14 @@ async function notes() {
   // Sans réseau et sans données gardées : la page s'ouvre quand même, pour dicter une note
   const [list, clients, chs] = await Promise.all(['notes', 'clients', 'chantiers'].map(k => api(k).catch(e => { if (e.reseau) return []; throw e; })));
   const att = attente().filter(a => a.type === 'note');
-  head('Notes', 'Sur place, dites ce que vous voyez : mesures, travaux, matériaux. Vous en ferez le devis plus tard.');
+  head('Notes'); // l'explication est dans l'exemple de la zone d'écriture (et l'aide de page)
   const lie = n => (n.chantier_id ? 'ch:' + n.chantier_id : n.client_id ? 'cl:' + n.client_id : '');
   chs.sort((a, b) => (a.statut === 'termine') - (b.statut === 'termine'));
-  // Comme un bloc-notes : une zone d'écriture blanche avec un petit micro, puis les notes en cartes
+  // Comme un bloc-notes : une zone d'écriture blanche avec le micro en vedette, puis les notes rangées par chantier / client
   view.innerHTML = `<div class="stack">
 <section class="panel ncompose">
   <textarea id="ntxt" rows="3" aria-label="Texte de la note" placeholder="Ex. : chez M. Martin, salle de bain 2 m sur 3, refaire la faïence, prévoir 6 sacs de colle."></textarea>
-  <div class="nbar"><button class="mic sm" id="nmic" aria-pressed="false" aria-label="Dicter une note">${icon('mic', 20)}</button><span class="muted" id="nst">Dictez ou écrivez</span>
+  <div class="nbar"><button class="mic sm nmic" id="nmic" aria-pressed="false">${icon('mic', 20)}<span class="t">Dicter une note</span></button><span class="muted" id="nst"></span>
   <select id="nlie" aria-label="Pour quel chantier ou client"><option value="">Pour : rien de précis</option>
   <optgroup label="Chantiers">${chs.map(c => `<option value="ch:${c.id}">${h(c.nom)}${c.client_nom ? ' – ' + h(c.client_nom) : ''}</option>`).join('')}</optgroup>
   <optgroup label="Clients">${clients.map(c => `<option value="cl:${c.id}">${h(c.nom)}</option>`).join('')}</optgroup></select>
@@ -2547,12 +2999,22 @@ ${list.length || att.length ? '' : `<div class="panel empty">${icon('note', 28)}
   if (pre) sel.value = 'ch:' + pre;
   // Faire le devis = toutes les notes du même chantier (ou client), de la plus ancienne à la plus récente
   const groupe = n => (lie(n) ? list.filter(x => lie(x) === lie(n)) : [n]).sort((a, b) => a.id - b.id);
-  $('#nlist').insertAdjacentHTML('beforeend', list.map(n => {
-    const g = groupe(n).length;
-    return `<article class="ncard" data-n="${n.id}"><header><span class="chip">${icon(n.chantier_id ? 'helmet' : n.client_id ? 'users' : 'note', 15)}</span><div><b>${h(n.chantier_nom || n.client_nom || 'Note libre')}</b><small>${dfr(n.created_at.slice(0, 10))}${n.chantier_nom && n.client_nom ? ' · ' + h(n.client_nom) : ''}</small></div>
-</header>
-<p>${h(n.texte)}</p><footer><button class="btn yellow sm" data-devis>${icon('sparkle', 14)}Faire le devis${g > 1 ? ` avec ces ${g} notes` : ''}</button><span style="flex:1"></span>
-<button class="btn ghost icon sm" data-edit title="Modifier ou compléter" aria-label="Modifier ou compléter">${icon('note', 15)}</button><button class="btn ghost icon sm" data-del title="Supprimer la note" aria-label="Supprimer la note">${icon('trash', 15)}</button></footer></article>`;
+  // Chiffres et mesures en gras (« 4,20 × 5,60 m », « 6 sacs ») : c'est ce qui sert au devis. Sur le texte déjà échappé (« &#39; » ignoré).
+  const U = '(?:\\s?(?:m²|m2|m³|cm|mm|ml|m|kg|€|%|sacs?|u))?', N = '\\d+(?:[,.]\\d+)?' + U;
+  const CHIFFRES = new RegExp(`(?<![#\\p{L}\\d,.])${N}(?:\\s?(?:×|x|sur)\\s?${N})*(?![\\p{L}\\d²³])`, 'gu');
+  const quand = d => (joursJusqua(d.slice(0, 10)) < -6 ? 'le ' + dfr(d.slice(0, 10)) : depuis(d));
+  const outils = `<span style="flex:1"></span><button class="btn ghost icon sm" data-edit title="Modifier ou compléter" aria-label="Modifier ou compléter">${icon('note', 15)}</button><button class="btn ghost icon sm" data-del title="Supprimer la note" aria-label="Supprimer la note">${icon('trash', 15)}</button>`;
+  const carte = (n, devis) => `<article class="ncard" data-n="${n.id}"><p>${h(n.texte).replace(CHIFFRES, '<b>$&</b>')}</p>
+<footer>${devis ? `<button class="btn yellow sm" data-devis>${icon('sparkle', 14)}Faire le devis</button>` : ''}<small>${quand(n.created_at)}</small>${outils}</footer></article>`;
+  // Une rangée par chantier / client (le plus récent d'abord), « Faire le devis » une fois pour toutes ses notes ; notes libres à la fin
+  const grp = new Map();
+  for (const n of [...list].sort((a, b) => b.id - a.id)) { const k = lie(n); if (!grp.has(k)) grp.set(k, []); grp.get(k).push(n); }
+  $('#nlist').insertAdjacentHTML('afterend', [...grp].sort(([a], [b]) => !a - !b).map(([k, g]) => {
+    const n = g[0], nom = k ? n.chantier_nom || n.client_nom : 'Notes libres', cli = n.client_nom || nom;
+    return `<section class="ngrp ${k ? teinteDe(initials(cli) + cli) : ''}"><header class="ngh"><span class="av ${k ? teinteDe(initials(cli) + cli) : ''}">${icon(n.chantier_id ? 'helmet' : n.client_id ? 'users' : 'note', 16)}</span>
+<div><b>${h(nom)}</b><small>${n.chantier_nom && n.client_nom ? h(n.client_nom) + ' · ' : ''}${plural(g.length, 'note')}</small></div>
+${k ? `<button class="btn yellow sm" data-devis data-n="${n.id}">${icon('sparkle', 14)}Faire le devis${g.length > 1 ? ` avec ces ${g.length} notes` : ''}</button>` : ''}</header>
+<div class="ngrid">${g.map(x => carte(x, !k)).join('')}</div></section>`;
   }).join(''));
   let edit = null;
   const reset = () => { edit = null; txt.value = ''; sel.value = pre ? 'ch:' + pre : ''; $('#nok span').textContent = 'Garder la note'; $('#nannule').hidden = true; };
@@ -2570,9 +3032,9 @@ ${list.length || att.length ? '' : `<div class="panel empty">${icon('note', 28)}
   });
   $('#nannule').onclick = reset;
   mic($('#nmic'), { initial: () => txt.value, // on peut redicter pour compléter : la suite s'ajoute
-    onState: on => { $('#nst').textContent = on ? 'Je vous écoute… appuyez pour terminer' : 'Dictez ou écrivez'; },
+    onState: on => { $('#nst').textContent = on ? 'Je vous écoute…' : ''; $('#nmic .t').textContent = on ? 'Terminer' : 'Dicter une note'; },
     onLive: (f, i) => { txt.value = f + i; }, onFinal: f => { if (f) txt.value = f; } });
-  $('#nlist').onclick = async e => {
+  view.querySelector('.stack').onclick = async e => {
     const b = e.target.closest('button'), n = list.find(x => x.id === +e.target.closest('[data-n]')?.dataset.n);
     if (!b || !n) return;
     if ('devis' in b.dataset) {
@@ -2640,8 +3102,7 @@ ${t.builtin ? '' : `<a href="#/template/${t.id}">${icon('layout', 16)}Modifier</
 // Éditeur visuel, comme dans Word : la page d'exemple est modifiable directement. Les balises du gabarit ({{x}}, {{{x}}})
 // deviennent des zones en pointillé non modifiables (remplies à chaque devis) ; à l'enregistrement elles redeviennent des balises.
 const BALISE = /\{\{(\{?)\s*([\w.]+)\s*\}?\}\}/g;
-const POLICES = ['Arial', 'Calibri', 'Georgia', 'Helvetica', 'Tahoma', 'Times New Roman', 'Trebuchet MS', 'Verdana', 'Courier New'];
-const TAILLES = [['1', 'Très petit'], ['2', 'Petit'], ['3', 'Normal'], ['4', 'Moyen'], ['5', 'Grand'], ['6', 'Très grand'], ['7', 'Énorme']];
+const TAILLES =[['1', 'Très petit'], ['2', 'Petit'], ['3', 'Normal'], ['4', 'Moyen'], ['5', 'Grand'], ['6', 'Très grand'], ['7', 'Énorme']];
 const ED_CSS = `<style>[data-ph]{outline:1px dashed #9aa3ad;outline-offset:1px;background:rgba(31,79,182,.06);border-radius:2px;cursor:default}
 [data-ph]:hover{outline-color:#1f4fb6}.ed-sel{outline:2px solid #1f4fb6!important;outline-offset:3px}img{cursor:pointer}.page{padding:var(--ed-marge,24px)!important}</style>`;
 // Marges de la page (comme Word) : une balise <style id="kd-marges"> dans l'en-tête du modèle, lue par le PDF (@page) et par les éditeurs (--ed-marge).
@@ -2655,10 +3116,12 @@ async function editTemplate(id) {
   const B = (c, label, ic) => `<button type="button" data-c="${c}" title="${label}" aria-label="${label}">${ic}</button>`;
   view.innerHTML = `<div class="word"><div class="wbar" role="toolbar" aria-label="Mise en forme">
 <input id="nom" class="wnom" value="${h(t.nom)}" aria-label="Nom de la mise en page">
+<span class="grp">${B('annuler', 'Annuler (Ctrl Z)', icon('undo'))}${B('retablir', 'Rétablir (Ctrl Y)', icon('redo'))}</span>
 <select id="police" aria-label="Police"><option value="">Police</option>${POLICES.map(p => `<option style="font-family:'${p}'">${p}</option>`).join('')}</select>
 <select id="taille" aria-label="Taille du texte"><option value="">Taille</option>${TAILLES.map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select>
 <span class="grp">${B('bold', 'Gras', '<b>G</b>')}${B('italic', 'Italique', '<i>I</i>')}${B('underline', 'Souligné', '<u>S</u>')}</span>
-<label class="clr" title="Couleur du texte"><span>A</span><input type="color" id="fg" value="#1d1d1b" aria-label="Couleur du texte"></label>
+<button type="button" id="fg" class="fcoul" title="Couleur du texte sélectionné" aria-label="Couleur du texte sélectionné" aria-haspopup="true"><b>A</b><i></i></button>
+<button type="button" id="bg" class="fcoul" title="Couleur de fond du bloc ou de la case sélectionnés" aria-label="Couleur de fond du bloc sélectionné" aria-haspopup="true">${FOND_IC}<i></i></button>
 <span class="grp">${B('justifyLeft', 'Aligner à gauche', icon('alignL'))}${B('justifyCenter', 'Centrer', icon('alignC'))}${B('justifyRight', 'Aligner à droite', icon('alignR'))}</span>
 <span class="grp">${B('up', 'Monter le bloc sélectionné', icon('up'))}${B('down', 'Descendre le bloc sélectionné', icon('down'))}${B('suppr', 'Supprimer le bloc sélectionné (touche Suppr)', icon('trash'))}${B('libre', 'Écrire mon propre texte à la place de la zone automatique (ou double-clic dessus)', icon('pencil'))}</span>
 <button type="button" id="img" title="Insérer une image ou un logo">${icon('image')}Image</button><input type="file" id="imgf" class="sr" accept="image/png,image/jpeg,image/webp">
@@ -2720,6 +3183,10 @@ async function editTemplate(id) {
     if (bloc.matches('[data-ph]')) { const c = d.createElement('div'); bloc.before(c); c.append(bloc); bloc.classList.remove('ed-sel'); bloc = c; c.classList.add('ed-sel'); }
     bloc.style[prop] = v;
   };
+  // Couleurs : palette commune (base + déjà utilisées, dont celles de cette mise en page)
+  const palTpl = (btn, k, appliquer) => ouvrirPalette(btn, k, { couleur: ex.entreprise.couleur, aucun: k === 'fd' ? 'Sans fond' : '',
+    utilisees: couleursDans(d.body.innerHTML + rawHead), choisir: v => { appliquer(v); if (v) btn.querySelector('i').style.background = v; } });
+  $('#bg').onclick = e => { if (!bloc) return toast('Cliquez d’abord sur un bloc de la page.'); palTpl(e.currentTarget, 'fd', v => { style('backgroundColor', v); plusTard(); }); };
   $('#avant').oninput = e => style('marginTop', (+e.target.value || 0) + 'px');
   $('#apres').oninput = e => style('marginBottom', (+e.target.value || 0) + 'px');
   $('#larg').oninput = e => { style('width', e.target.value + '%'); if (bloc) bloc.style.maxWidth = 'none'; };
@@ -2731,13 +3198,49 @@ async function editTemplate(id) {
     if (!v) return;
     rawHead = rawHead.replace(KD_MARGES, '') + `<style id="kd-marges">@page{margin:${v}mm}:root{--ed-marge:${v}mm}</style>`;
     d.head.innerHTML = remplir(rawHead) + ED_CSS;
+    garder();
   };
+  // Ctrl Z / Ctrl Y sur tout (texte, mise en forme, blocs déplacés ou supprimés, marges, couleur) :
+  // une photo de la page après chaque pause de 0,5 s, 100 au plus.
+  let hist = [], pos = -1, tGarde;
+  const etat = () => ({ b: d.body.innerHTML.replace(/\s?\bed-sel\b/g, ''), hd: rawHead, c: ex.entreprise.couleur });
+  const garder = () => {
+    clearTimeout(tGarde);
+    const e = etat(), cur = hist[pos];
+    if (cur && cur.b === e.b && cur.hd === e.hd && cur.c === e.c) return;
+    hist = hist.slice(0, pos + 1); hist.push(e);
+    if (hist.length > 100) hist.shift();
+    pos = hist.length - 1;
+  };
+  const plusTard = () => { clearTimeout(tGarde); tGarde = setTimeout(garder, 500); };
+  const aller = sens => {
+    garder();
+    const e = hist[pos + sens];
+    if (!e) return toast(sens < 0 ? 'Rien à annuler' : 'Rien à rétablir');
+    pos += sens;
+    d.body.innerHTML = e.b;
+    if (e.hd !== rawHead || e.c !== ex.entreprise.couleur) {
+      rawHead = e.hd; ex.entreprise.couleur = e.c; $('#coul').value = e.c;
+      d.head.innerHTML = remplir(rawHead) + ED_CSS;
+      $('#marges').value = (KD_MARGES.exec(rawHead)?.[0].match(/margin:(\d+)mm/) || [])[1] || '';
+    }
+    bloc = zoneClic = null; $('#imgw').hidden = true;
+  };
+  const raccourci = e => {
+    if (!fr.isConnected) return removeEventListener('keydown', raccourci); // page quittée
+    const k = e.key.toLowerCase();
+    if (!(e.ctrlKey || e.metaKey) || (k !== 'z' && k !== 'y') || document.querySelector('dialog[open]')) return;
+    if (e.target.matches?.('input:not([type=color]):not([type=range]), textarea')) return; // nom de la mise en page : Ctrl Z du champ
+    e.preventDefault(); aller(k === 'y' || e.shiftKey ? 1 : -1);
+  };
+  addEventListener('keydown', raccourci); d.addEventListener('keydown', raccourci);
+  d.addEventListener('beforeinput', e => { if (/^history(Undo|Redo)$/.test(e.inputType)) { e.preventDefault(); aller(e.inputType === 'historyUndo' ? -1 : 1); } }); // menu Modifier du navigateur
   let zoneClic; // dernière zone automatique cliquée (un bloc peut en contenir plusieurs)
   d.addEventListener('click', e => {
     const atome = e.target.closest('img, [data-ph]');
     zoneClic = atome?.matches('[data-ph]') ? atome : null;
     if (atome) { const r = d.createRange(); r.selectNode(atome); d.getSelection().removeAllRanges(); d.getSelection().addRange(r); }
-    choisir(e.target.closest('img, div[data-ph], p, h1, h2, h3, h4, h5, h6, table, ul, ol, div'));
+    choisir(e.target.closest('img, div[data-ph], p, h1, h2, h3, h4, h5, h6, td, th, table, ul, ol, div'));
   });
   const bouger = sens => {
     if (!bloc) return toast('Cliquez d’abord sur un bloc de la page.');
@@ -2749,12 +3252,9 @@ async function editTemplate(id) {
   const cmd = (c, v = null) => { fr.contentWindow.focus(); return d.execCommand(c, false, v); };
   // comme Word : on retire tout le bloc encadré (zone automatique avec son cadre), Ctrl Z le remet.
   // Pas execCommand('delete') : Chrome collerait le bloc suivant dans le précédent.
-  let annuler = []; // ce que Ctrl Z défait avant le navigateur (suppression de bloc, zone passée en texte libre)
   const supprimer = () => {
     if (!bloc) return toast('Cliquez d’abord sur le bloc à supprimer.');
-    const [n, p, apres] = [bloc, bloc.parentNode, bloc.nextSibling];
-    n.classList.remove('ed-sel'); n.remove();
-    annuler.push(() => p.insertBefore(n, apres?.parentNode === p ? apres : null));
+    garder(); bloc.remove();
     bloc = null; $('#imgw').hidden = true; d.getSelection().removeAllRanges();
   };
   // Zone automatique → texte ordinaire, modifiable comme le reste ; elle ne se remplit plus à chaque devis.
@@ -2763,16 +3263,12 @@ async function editTemplate(id) {
     if (!z) return toast('Cliquez d’abord sur une zone en pointillé.');
     if (!await modal({ title: 'Écrire votre propre texte ici ?', ok: 'Écrire mon texte',
       text: `<b>${h(z.title.replace(/ : rempli automatiquement$/, ''))}</b> ne se remplira plus tout seul : le texte affiché devient du texte normal, que vous modifiez comme dans Word. Il sera <b>le même sur tous vos devis et factures</b> : un montant (acompte, TVA…) ne changera plus d’un devis à l’autre, pensez à l’enlever.` })) return;
-    const tok = z.dataset.ph, html = z.innerHTML, titre = z.title;
-    z.removeAttribute('data-ph'); z.removeAttribute('contenteditable'); z.removeAttribute('title');
-    annuler.push(() => { z.dataset.ph = tok; z.contentEditable = 'false'; z.title = titre; z.innerHTML = html; });
+    garder(); z.removeAttribute('data-ph'); z.removeAttribute('contenteditable'); z.removeAttribute('title');
     fr.contentWindow.focus();
     const r = d.createRange(); r.selectNodeContents(z); r.collapse(false); d.getSelection().removeAllRanges(); d.getSelection().addRange(r);
   };
   d.addEventListener('dblclick', e => { const z = e.target.closest('[data-ph]'); if (z) { e.preventDefault(); libre(z); } });
-  d.addEventListener('input', () => { annuler = []; }); // on a tapé ensuite : Ctrl Z revient au navigateur
   d.addEventListener('keydown', e => {
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z' && !e.shiftKey && annuler.length) { e.preventDefault(); annuler.pop()(); return; }
     if (e.key !== 'Delete' && e.key !== 'Backspace') return;
     const s = d.getSelection(), r = s.rangeCount && s.getRangeAt(0);
     const n = r && r.startContainer === r.endContainer && r.endOffset - r.startOffset === 1 && r.startContainer.childNodes[r.startOffset];
@@ -2783,11 +3279,11 @@ async function editTemplate(id) {
   bar.onmousedown = e => { if (e.target.closest('button')) e.preventDefault(); }; // garde la sélection dans la page
   bar.onclick = e => {
     const c = e.target.closest('[data-c]')?.dataset.c;
-    if (c === 'up' || c === 'down') bouger(c === 'up' ? -1 : 1); else if (c === 'suppr') supprimer(); else if (c === 'libre') libre(zoneClic && bloc?.contains(zoneClic) ? zoneClic : null); else if (c) cmd(c);
+    if (c === 'annuler' || c === 'retablir') aller(c === 'annuler' ? -1 : 1); else if (c === 'up' || c === 'down') bouger(c === 'up' ? -1 : 1); else if (c === 'suppr') supprimer(); else if (c === 'libre') libre(zoneClic && bloc?.contains(zoneClic) ? zoneClic : null); else if (c) cmd(c);
   };
   $('#police').onchange = e => { if (e.target.value) cmd('fontName', e.target.value); e.target.value = ''; };
   $('#taille').onchange = e => { if (e.target.value) cmd('fontSize', e.target.value); e.target.value = ''; };
-  $('#fg').onchange = e => cmd('foreColor', e.target.value);
+  $('#fg').onclick = e => palTpl(e.currentTarget, 'c', v => cmd('foreColor', v));
   $('#img').onclick = () => $('#imgf').click();
   $('#imgf').onchange = async e => {
     const f = e.target.files[0];
@@ -2808,7 +3304,10 @@ async function editTemplate(id) {
     ex.entreprise.couleur = e.target.value;
     d.head.innerHTML = remplir(rawHead) + ED_CSS;
     for (const el of attrs()) for (const a of [...el.attributes]) if (a.name.startsWith('data-raw-')) el.setAttribute(a.name.slice(9), remplir(a.value));
+    plusTard();
   };
+  garder(); // état de départ
+  new MutationObserver(plusTard).observe(d.body, { subtree: true, childList: true, attributes: true, characterData: true });
   $('#save').onclick = () => busy($('#save'), async () => {
     const b = d.body.cloneNode(true);
     b.querySelectorAll('[data-ph]').forEach(c => c.replaceWith(c.dataset.ph));
@@ -2916,16 +3415,19 @@ ${liste(st.regles, 'regle')}
   }
   if (tab === 'equipe') {
     const users = await api('equipe'), adm = ME.user.role === 'admin';
+    const OPT_ROLES = [['membre', 'Employé'], ['lecture', 'Lecture seule'], ['admin', 'Patron']];
     T.innerHTML = `<section class="panel"><div class="ph"><h2>Membres de ${h(ME.entreprise)}</h2>${adm ? `<button class="btn primary" id="add">${icon('plus', 16)}Ajouter un membre</button>` : ''}</div><div class="pb" style="padding:4px 0">
-<table class="list"><tbody>${users.map(u => `<tr><td><div class="who">${avatar(u.nom || u.email)}<div><b>${h(u.nom || u.email)}</b><small>${h(u.email)}</small></div></div></td><td>${u.role === 'admin' ? P('Administrateur', 'plan') : P('Membre')}</td>
+<table class="list"><tbody>${users.map(u => `<tr><td><div class="who">${avatar(u.nom || u.email)}<div><b>${h(u.nom || u.email)}</b><small>${h(u.email)}</small></div></div></td>
+<td>${adm && u.id !== ME.user.id ? `<select data-role="${u.id}" aria-label="Rôle de ${h(u.nom || u.email)}">${OPT_ROLES.map(([k, l]) => `<option value="${k}" ${k === u.role ? 'selected' : ''}>${l}</option>`).join('')}</select>` : P(ROLES[u.role] || 'Employé', u.role === 'admin' ? 'plan' : '')}</td>
 <td class="n">${adm && u.id !== ME.user.id ? `<button class="btn ghost danger" data-deluser="${u.id}">${icon('trash', 16)}Retirer</button>` : ''}</td></tr>`).join('')}</tbody></table></div></section>
-<p class="muted">Chaque membre a son propre accès et voit les données de l’entreprise. Seuls les administrateurs gèrent l’équipe.</p>`;
+<p class="muted"><b>Patron</b> : tout, y compris les factures, les réglages et l’équipe. <b>Employé</b> : devis, clients, chantiers, agenda, notes, dépenses et règlements reçus ; pas les factures, les réglages ni les suppressions. <b>Lecture seule</b> : consulte et télécharge, sans rien modifier (offert : ne compte pas dans les utilisateurs de votre formule, idéal pour le comptable ou le secrétariat).</p>`;
     if (adm) $('#add').onclick = async () => {
       const v = await modal({ title: 'Ajouter un membre', ok: 'Créer l’accès', text: 'Communiquez-lui son mot de passe provisoire : il pourra le changer dans Mon compte.',
         fields: [{ name: 'nom', label: 'Nom' }, { name: 'email', label: 'E-mail', type: 'email', required: true }, { name: 'password', label: 'Mot de passe provisoire', required: true, hint: '8 caractères minimum' },
-          { name: 'role', label: 'Rôle', type: 'select', options: [['membre', 'Membre'], ['admin', 'Administrateur']] }] });
+          { name: 'role', label: 'Ce qu’il peut faire', type: 'select', options: OPT_ROLES }] });
       if (v) { try { await api('equipe', 'POST', v); toast('Accès créé'); route(); } catch (e) { toast(e.message, 'crit'); } }
     };
+    T.onchange = async e => { const s = e.target.closest('[data-role]'); if (s) try { await api('equipe/' + s.dataset.role, 'PUT', { role: s.value }); toast('Rôle changé'); } catch (err) { toast(err.message, 'crit'); route(); } };
     T.onclick = async e => { const b = e.target.closest('[data-deluser]'); if (b && await confirmer('Retirer ce membre ?', 'Il ne pourra plus se connecter.', 'Retirer')) { await api('equipe/' + b.dataset.deluser, 'DELETE'); route(); } };
   }
   if (tab === 'compte') {
@@ -2965,6 +3467,20 @@ ${field({ name: 'ancien', label: 'Mot de passe actuel', type: 'password', requir
 
 // ---------- Agenda : mois en grille, journée choisie à côté, propositions de Claude en haut ----------
 const MOIS_FR = m => new Date(m + '-15T12:00').toLocaleDateString(LOC, { month: 'long', year: 'numeric' });
+// Carte des visites : carte.html (Leaflet + plan IGN) dans un cadre, la liste des arrêts à côté. ?j=1|2|7 jours.
+async function carte() {
+  const j = +(location.hash.match(/[?&]j=(\d+)/) || [])[1] || 1, pts = await api('carte?jours=' + j);
+  const rdv = pts.filter(p => p.k === 'rdv'), chs = pts.filter(p => p.k === 'chantier'), go = a => `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(a)}`;
+  const tournee = rdv.length > 1 && `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(rdv.at(-1).adresse)}&waypoints=${rdv.slice(0, -1).slice(0, 9).map(p => encodeURIComponent(p.adresse)).join('|')}`;
+  head('Carte des visites', `${plural(rdv.length, 'rendez-vous', 'rendez-vous')} avec une adresse${chs.length ? `, ${plural(chs.length, 'chantier')} en cours` : ''}.`,
+    `<div class="seg">${[[1, 'Aujourd’hui'], [2, 'Et demain'], [7, '7 jours']].map(([n, l]) => `<a class="${n === j ? 'on' : ''}" href="#/carte?j=${n}">${l}</a>`).join('')}</div>
+${tournee ? `<a class="btn primary" target="_blank" rel="noopener" href="${h(tournee)}">${icon('pin', 16)}Faire la tournée</a>` : ''}`);
+  const ligne = (p, n) => `<li><span class="hr"><b>${n ? n + '.' : icon('helmet', 16)}</b>${p.quand ? (p.quand.includes('T') ? p.quand.slice(11, 16).replace(':', ' h ') : 'Journée') : ''}</span>
+<div class="t"><b>${h(p.t)}</b><small>${h([j > 1 && p.quand && dshort(p.quand.slice(0, 10)), p.qui, p.adresse.replace(/\n/g, ', '), p.lat == null && 'introuvable sur la carte'].filter(Boolean).join(' · '))}</small></div>
+<a class="btn sm" target="_blank" rel="noopener" href="${h(go(p.adresse))}">Partir</a></li>`;
+  view.innerHTML = `<div class="cartev"><iframe class="panel" src="/carte.html?jours=${j}" title="Carte des visites"></iframe>
+<section class="panel"><div class="pb"><ul class="evs">${rdv.map((p, i) => ligne(p, i + 1)).join('') || '<li class="muted">Aucun rendez-vous avec une adresse.</li>'}${chs.map(p => ligne(p, 0)).join('')}</ul></div></section></div>`;
+}
 async function agenda(arg) {
   const [list, chs] = await Promise.all([api('rdv'), api('chantiers')]);
   const prop = list.filter(r => r.statut === 'propose').sort((a, b) => a.debut.localeCompare(b.debut));
@@ -2980,7 +3496,7 @@ async function agenda(arg) {
   const semaine = evs.filter(e => !e.k && e.debut.slice(0, 10) >= today() && e.debut.slice(0, 10) < new Date(Date.now() + 7 * 864e5).toISOString().slice(0, 10)).length;
   head('Agenda', `${semaine ? `${plural(semaine, 'rendez-vous', 'rendez-vous')} dans les 7 prochains jours` : 'Aucun rendez-vous dans les 7 prochains jours'}${prop.length ? `, ${prop.length} à confirmer` : ''}.`,
     `<button class="btn" id="scan" title="Kadra lit vos derniers échanges avec les clients">${icon('sparkle', 16)}Chercher dans mes e-mails</button>
-<button class="btn" id="tel">${icon('phone', 16)}Sur mon téléphone</button><button class="btn primary" id="new">${icon('plus')}Nouveau rendez-vous</button>`);
+<a class="btn" href="#/carte">${icon('pin', 16)}Carte des visites</a><button class="btn" id="tel">${icon('phone', 16)}Sur mon téléphone</button><button class="btn primary" id="new">${icon('plus')}Nouveau rendez-vous</button>`);
   // Tout tient dans l'écran (Hivan) : le calendrier à gauche sur toute la hauteur, le reste à droite dans une colonne qui défile seule
   view.innerHTML = `<div class="agenda"><section class="panel" id="cal"></section><div class="acol">
 <section class="panel" id="jour"></section>
@@ -3068,13 +3584,18 @@ async function mails(id) {
   head('E-mails', `Tous vos échanges avec vos clients, rangés par conversation.${nonLus ? ` ${plural(nonLus, 'conversation non lue', 'conversations non lues')}.` : ''}`,
     `${S.imap_host ? `<button class="btn" id="relever">${icon('undo', 16)}Relever la boîte mail</button>` : ''}<button class="btn yellow" id="ai">${icon('sparkle', 16)}Rédiger avec Kadra</button>`);
   const conv = id && convs.find(c => c.ms.some(m => m.id === +id));
-  view.innerHTML = `${S.imap_host ? '' : `<div class="ask" style="margin-bottom:14px">${icon('mail')}<div>Seuls les e-mails envoyés depuis Kadra apparaissent. <a href="#/parametres/relances">Branchez votre boîte mail</a> pour recevoir ici les réponses de vos clients.</div></div>`}
+  view.innerHTML = `${S.imap_host ? '' : `<div class="ask" style="margin-bottom:14px">${icon('mail')}<div>Seuls les e-mails envoyés depuis Kadra apparaissent. <button class="lien" id="brancher">Branchez votre boîte mail</button> pour recevoir ici les réponses de vos clients.</div></div>`}
 <div class="boite ${conv ? 'lit' : ''}">
 <aside class="dossiers"><button class="btn primary" id="write">${icon('plus', 16)}Nouveau message</button>
 <nav>${F.map(([k, l, ic]) => `<button data-f="${k}" class="${!boiteEtat.cli && k === boiteEtat.f ? 'on' : ''}">${icon(ic, 17)}<span>${l}</span>${k === 'recus' && nonLus ? `<em>${nonLus}</em>` : ''}</button>`).join('')}</nav>
 ${avec.length ? `<h4>Clients</h4><nav class="clis">${avec.map(c => `<button data-cli="${c.id}" class="${String(c.id) === boiteEtat.cli ? 'on' : ''} ${c.nl ? 'nl' : ''}"><span class="av">${initiale(c.nom)}</span><span>${h(c.nom)}</span><em>${c.n}</em></button>`).join('')}</nav>` : ''}</aside>
 <section class="panel boitep" id="main"></section></div>`;
   const main = $('#main');
+  // Boîte mail proposée la 1re fois qu'il ouvre E-mails (là où elle sert), pas à la 1re connexion ; une fois par appareil
+  let vu = true; try { vu = localStorage.getItem('kadra_boite_' + ME.user.id) === '1'; localStorage.setItem('kadra_boite_' + ME.user.id, '1'); } catch {}
+  const brancher = async first => { if (await brancherBoite(first)) route(); };
+  if ($('#brancher')) $('#brancher').onclick = () => brancher();
+  if (!vu && !S.imap_host && ME.user.role === 'admin' && !ME.presentation && !visiteEn()) setTimeout(() => brancher(true));
   const nomConv = c => (pourMoi(c.der) ? 'Kadra' : c.der.client_nom || c.ms.find(m => m.sens === 'recu')?.de || c.der.a || '(sans adresse)');
 
   const drawList = () => {
@@ -3169,9 +3690,13 @@ ${avis ? '<p class="muted pad">Message envoyé par Kadra pour vous informer : pa
 
 // ---------- Équipe Kadra : modèles à reproduire (prestation) ----------
 async function kadraAdmin() {
-  const list = await api('kadra/demandes');
-  head('Modèles à reproduire', 'Devis envoyés par les artisans. « Reproduire » crée la mise en page dans leur compte, la met par défaut et les prévient par e-mail.');
-  view.innerHTML = list.length ? `<div class="stack">${list.map(d => `<section class="panel" data-d="${d.id}"><div class="pb">
+  const [list, aides] = await Promise.all([api('kadra/demandes'), api('kadra/aides')]);
+  head('Demandes des artisans', 'Boîtes mail à brancher avec eux, et modèles de devis à reproduire (« Reproduire » crée la mise en page dans leur compte, la met par défaut et les prévient par e-mail).');
+  const aidesHtml = aides.length ? `<h3 class="hh">À rappeler : boîte mail à brancher</h3><div class="stack">${aides.map(a => `<section class="panel" data-a="${a.id}"><div class="pb">
+<p style="margin:0 0 6px">${a.fait ? P('Fait', 'good', 'check') : P('À rappeler', 'warn', 'clock')} <b>${h(a.entreprise)}</b> <span class="muted">${h(a.user_email)}, le ${dfr(a.created_at.slice(0, 10))}</span></p>
+<p style="margin:0 0 6px"><a href="${h(telLink(a.tel))}">${icon('phone', 16)} ${h(a.tel)}</a>${a.boite ? ` · boîte ${h(a.boite)}` : ''}${a.message ? ` · ${h(a.message)}` : ''}</p>
+${a.erreur ? `<p class="muted" style="margin:0 0 6px">Erreur vue : ${h(a.erreur)}</p>` : ''}${a.fait ? '' : `<button class="btn" data-fait>${icon('check', 16)}C’est fait</button>`}</div></section>`).join('')}</div><h3 class="hh">Modèles à reproduire</h3>` : '';
+  view.innerHTML = aidesHtml + (list.length ? `<div class="stack">${list.map(d => `<section class="panel" data-d="${d.id}"><div class="pb">
 <p style="margin:0 0 6px">${d.statut === 'faite' ? P('Fait', 'good', 'check') : P('À faire', 'warn', 'clock')} <b>${h(d.entreprise)}</b> <span class="muted">${h(d.user_email)}, le ${dfr(d.created_at.slice(0, 10))}</span></p>
 <p style="margin:0 0 6px"><a href="/api/kadra/demandes/${d.id}/fichier" target="_blank" rel="noopener">${icon('download', 16)} ${h(d.nom)}</a>${d.lisible || d.template_id ? '' : ' <span class="muted">(Word ou ancien Excel : ouvrez-le, enregistrez-le en PDF ou en .xlsx, puis « Avec un autre fichier »)</span>'}</p>
 ${d.message ? `<p class="ink2" style="margin:0 0 6px;white-space:pre-wrap">${h(d.message)}</p>` : ''}
@@ -3179,7 +3704,7 @@ ${d.message ? `<p class="ink2" style="margin:0 0 6px;white-space:pre-wrap">${h(d
 <label class="btn">${icon('upload', 16)}Avec un autre fichier<input type="file" class="sr" data-autre accept="image/png,image/jpeg,image/webp,application/pdf,.xlsx"></label>
 ${d.template_id ? `<a class="btn" href="/api/kadra/templates/${d.template_id}/apercu" target="_blank" rel="noopener">Voir le résultat</a>` : ''}
 <button class="btn ghost danger" data-del>${icon('trash', 16)}Supprimer</button><span class="muted" data-st aria-live="polite"></span></div></div></section>`).join('')}</div>`
-    : `<div class="empty">${icon('layout', 28)}<p>Aucune demande pour l’instant.</p></div>`;
+    : `<div class="empty">${icon('layout', 28)}<p>Aucun modèle à reproduire pour l’instant.</p></div>`);
   const go = async (sec, file) => {
     $('[data-st]', sec).textContent = 'L’IA reproduit le modèle, environ une minute…';
     $$('button', sec).forEach(b => { b.disabled = true; });
@@ -3188,6 +3713,7 @@ ${d.template_id ? `<a class="btn" href="/api/kadra/templates/${d.template_id}/ap
   };
   view.onclick = async e => {
     const sec = e.target.closest('[data-d]'), b = e.target.closest('button');
+    if (b && 'fait' in b.dataset) { await api(`kadra/aides/${b.closest('[data-a]').dataset.a}/fait`, 'POST'); badges(); route(); return; }
     if (!sec || !b) return;
     if ('go' in b.dataset) go(sec);
     if ('del' in b.dataset && await confirmer('Supprimer cette demande ?', 'Le fichier envoyé par l’artisan sera effacé.')) { await api('kadra/demandes/' + sec.dataset.d, 'DELETE'); route(); }
@@ -3253,7 +3779,7 @@ async function visiteDemarrer(force) {
   VIS = visLire();
   if (force) VIS = { e: 0, vus: VIS?.vus || [] };
   else if (!VIS) {
-    if (ME.presentation || (await api('documents').catch(() => [0])).length) return; // compte déjà utilisé : ni visite ni bulles d'aide
+    if (ME.presentation || ME.user.role === 'lecture' || (await api('documents').catch(() => [0])).length) return; // compte déjà utilisé : ni visite ni bulles d'aide
     VIS = { e: 0, vus: [] };
   }
   if (VIS.e < 0) return;
@@ -3276,6 +3802,11 @@ async function visSortir() {
 // Bandeau tant que l'artisan regarde l'exemple hors de la visite (visite quittée, autre appareil) : jamais coincé dans le compte d'exemple
 function bandeauExemple() {
   $('#bac')?.remove();
+  if (ME && ME.formule === null && !location.hash.startsWith('#/abonnement')) { // essai fini sans formule : lecture seule
+    const b = document.createElement('div'); b.id = 'bac';
+    b.innerHTML = '<span>Essai terminé : vos documents restent consultables</span><a class="btn primary sm" href="#/abonnement">Choisir une formule</a>';
+    return document.body.append(b);
+  }
   if (!ME?.presentation || visiteEn()) return;
   const b = document.createElement('div'); b.id = 'bac';
   b.innerHTML = '<span>Vous regardez l’entreprise d’exemple</span><button class="btn primary sm">Revenir à mon compte</button>';
@@ -3507,20 +4038,25 @@ async function abonnement() {
   }
   const [a, { plans, comparer }] = await Promise.all([api('abonnement'), api('plans')]);
   const actif = a.statut === 'actif', jours = Math.ceil((Date.parse(a.essai_fin) - Date.now()) / 864e5), mien = plans.find(p => p.id === a.plan);
-  let periode = a.periode || 'an';
+  let periode = a.periode || 'an', choix = actif && mien ? mien.id : plans.find(p => p.conseille)?.id;
   head('Mon abonnement', actif ? `Formule ${mien?.nom || ''} active, payée ${a.periode === 'an' ? 'à l’année' : 'au mois'}` : a.statut === 'impaye' ? 'Dernier paiement refusé : mettez votre carte à jour' : a.statut === 'resilie' ? 'Abonnement résilié' : jours > 0 ? `Essai gratuit : encore ${plural(jours, 'jour')}` : 'Votre essai gratuit est terminé',
     a.gerer ? `<button class="btn" id="gerer">${icon('receipt', 16)}Carte, factures, résiliation</button>` : '');
   const cell = v => v === 1 ? `<span class="oui">${icon('check', 16)}</span>` : v === 0 ? '<span class="muted">—</span>' : h(v);
   const dessiner = () => {
     const an = periode === 'an';
-    view.innerHTML = `<div class="seg periode" role="group" aria-label="Période"><button data-p="mois" class="${an ? '' : 'on'}">Au mois</button><button data-p="an" class="${an ? 'on' : ''}">À l’année <em>−20 %</em></button></div>
-<div class="offres">${plans.map(p => `<section class="panel offre${p.conseille ? ' conseil' : ''}">${p.conseille ? '<em class="pill plan">Le plus choisi</em>' : ''}
-<h2>${h(p.nom)}</h2><p class="muted">${h(p.pour)}</p><div class="prix"><b>${an ? p.annuel : p.prix} €</b><span>HT / mois</span><small>${an ? `soit ${p.annuel * 12} € HT payés une fois par an` : 'sans engagement'}</small></div>
-${p.base ? `<p class="base">${h(p.base)}</p>` : ''}<ul>${p.points.map(x => `<li>${icon('check', 15)}${h(x)}</li>`).join('')}</ul>
-${actif && a.plan === p.id && a.periode === periode ? '<button class="btn" disabled>Votre formule</button>' : `<button class="btn ${p.conseille ? 'primary' : ''}" data-plan="${p.id}">${actif ? 'Passer à' : 'Choisir'} ${h(p.nom)}</button>`}</section>`).join('')}</div>
-<section class="panel cmp"><div class="ph"><h2>Comparer les formules</h2></div><div class="tw"><table class="list"><thead><tr><th></th>${plans.map(p => `<th>${h(p.nom)}</th>`).join('')}</tr></thead><tbody>${comparer.map(([l, ...v]) => `<tr><td>${h(l)}</td>${v.map(x => `<td>${cell(x)}</td>`).join('')}</tr>`).join('')}</tbody></table></div></section>
-<p class="muted offre-pied">Au mois : sans engagement. À l’année : 20 % moins cher, payé en une fois. Changement de formule à tout moment, au prorata. ${jours > 0 && !actif ? 'Les jours d’essai qui restent ne sont pas facturés. ' : ''}${a.paiement ? 'Paiement sécurisé par Stripe.' : 'Le paiement en ligne de l’abonnement ouvre bientôt.'} <a href="/legal.html#cgv" target="_blank" rel="noopener">Conditions de vente</a></p>`;
+    view.innerHTML = `<div class="choix"><div class="seg periode" role="group" aria-label="Période"><button data-p="mois" class="${an ? '' : 'on'}" aria-pressed="${!an}">Au mois</button><button data-p="an" class="${an ? 'on' : ''}" aria-pressed="${an}">À l’année <em>−20 %</em></button></div><p>${an ? 'Prix à l’année : payés en une fois, 20 % moins cher' : 'Prix au mois : payés chaque mois, sans engagement'}</p></div>
+<div class="offres">${plans.map(p => `<section class="panel offre${p.conseille ? ' conseil' : ''}${p.id === choix ? ' choisi' : ''}" data-id="${p.id}">${p.conseille ? '<em class="pill plan">Le plus choisi</em>' : ''}
+<h2>${h(p.nom)}</h2><p class="muted">${h(p.pour)}</p><div class="prix"><b>${an ? p.annuel : p.prix} €</b><span>HT / mois</span><small>${an ? `${p.annuel * 12} € HT payés en une fois par an<span class="eco">Vous économisez ${(p.prix - p.annuel) * 12} € par an</span>` : `Sans engagement · ou ${p.annuel} € à l’année`}</small></div>
+${p.base ? `<p class="base">${h(p.base)}</p>` : ''}<ul>${p.points.slice(0, 4).map(x => `<li>${icon('check', 15)}${h(x)}</li>`).join('')}</ul>
+${p.points.length > 4 ? `<a class="autres" href="#" data-tout>+ ${p.points.length - 4} autres, voir le tableau</a>` : ''}
+${actif && a.plan === p.id && a.periode === periode ? '<button class="btn" disabled>Votre formule</button>' : `<button class="btn ${p.id === choix ? 'primary' : ''}" data-plan="${p.id}">${actif ? `Passer à ${h(p.nom)}, ajusté au prorata` : `Payer ${an ? `${p.annuel * 12} € HT par an` : `${p.prix} € HT par mois`} par carte`}</button>
+${!actif && jours > 1 ? `<small class="muted apres">Rien à payer avant le ${new Date(a.essai_fin).toLocaleDateString('fr-FR', { day: 'numeric', month: 'long' })}, fin de votre essai</small>` : ''}`}</section>`).join('')}</div>
+<div class="rassure"><div>${icon('shield', 20)}Paiement sécurisé par Stripe</div><div>${icon('clock', 20)}Au mois : arrêtez quand vous voulez</div><div>${icon('card', 20)}Carte et factures gérées en un clic</div><div>${icon('file', 20)}Vos devis et factures restent à vous</div></div>
+<section class="panel cmp" id="tout"><div class="ph"><h2>Comparer les formules</h2></div><div class="tw"><table class="list"><thead><tr><th></th>${plans.map(p => `<th>${h(p.nom)}</th>`).join('')}</tr></thead><tbody>${comparer.map(([l, ...v]) => `<tr><td>${h(l)}</td>${v.map(x => `<td>${cell(x)}</td>`).join('')}</tr>`).join('')}</tbody></table></div></section>
+<p class="muted offre-pied">Au mois : sans engagement. À l’année : 20 % moins cher, payé en une fois. Changement de formule à tout moment, au prorata. ${jours > 0 && !actif ? 'Les jours d’essai qui restent ne sont pas facturés. ' : ''}${a.paiement ? '' : 'Le paiement en ligne de l’abonnement ouvre bientôt. '} <a href="/legal.html#cgv" target="_blank" rel="noopener">Conditions de vente</a></p>`;
     view.querySelectorAll('[data-p]').forEach(b => { b.onclick = () => { periode = b.dataset.p; dessiner(); }; });
+    view.querySelectorAll('.offre').forEach(c => { c.onclick = e => { if (!e.target.closest('a,button') && choix !== c.dataset.id) { choix = c.dataset.id; dessiner(); } }; });
+    view.querySelectorAll('[data-tout]').forEach(b => { b.onclick = e => { e.preventDefault(); $('#tout').scrollIntoView({ behavior: 'smooth' }); }; });
     view.querySelectorAll('[data-plan]').forEach(b => { b.onclick = () => busy(b, async () => {
       const r = await api('abonnement', 'POST', { plan: b.dataset.plan, periode });
       if (r.change) { toast('Formule changée'); route(); } else location.href = r.url;
@@ -3532,7 +4068,7 @@ ${actif && a.plan === p.id && a.periode === periode ? '<button class="btn" disab
 
 const ROUTES = {
   abonnement,
-  '': dashboard, analyse, nouveau, doc: editDoc, import: pageImport, client, chantiers, chantier, templates, template: editTemplate, parametres, kadra: kadraAdmin, catalogue, agenda, mails, depenses, notes,
+  '': dashboard, analyse, nouveau, doc: editDoc, import: pageImport, client, chantiers, chantier, templates, template: editTemplate, parametres, kadra: kadraAdmin, catalogue, agenda, carte, mails, depenses, notes,
   devis: () => liste('devis'), factures: () => liste('facture', location.hash.includes('?retard') ? 'retard' : 'tous'), modeles: () => liste('modele'),
   clients: () => clients(location.hash.split('?')[1]),
 };
@@ -3562,8 +4098,6 @@ async function boot() {
   shell(); route(); envoyerAttente();
   if (navigator.onLine) setTimeout(() => ['dashboard', 'documents', 'clients', 'chantiers', 'notes', 'rdv', 'catalog', 'depenses', 'templates'].forEach(k => api(k).catch(() => {})), 4000);
   if (!ME.user.langue) await choisirLangue(true);
-  let vu = true; try { vu = localStorage.getItem('kadra_boite_' + ME.user.id) === '1'; localStorage.setItem('kadra_boite_' + ME.user.id, '1'); } catch {}
-  if (!vu && !S.imap_host && ME.user.role === 'admin') await brancherBoite(true); // proposé une seule fois
   visiteDemarrer();
 }
 boot();
